@@ -1,17 +1,26 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, waitForElementToBeRemoved, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from '../App'
 import { VaultProvider } from '../vault/VaultContext'
+import { AuthProvider } from '../auth/AuthContext'
+import { SyncProvider } from '../sync/SyncContext'
 
 const SYNTHETIC_MASTER_PASSWORD = 'synthetic-master-password-for-tests'
 const WORKFLOW_TIMEOUT_MS = 30_000 // Argon2id (desktop_moderate) runs for real here, not mocked
 
+// Matches main.tsx's provider nesting: DashboardScreen's sync panel calls useAuth() and
+// useSync() unconditionally (even while the panel dialog itself is closed), so both
+// providers are required ancestors here, not just VaultProvider.
 function renderApp() {
   return render(
-    <VaultProvider>
-      <App />
-    </VaultProvider>,
+    <AuthProvider>
+      <SyncProvider>
+        <VaultProvider>
+          <App />
+        </VaultProvider>
+      </SyncProvider>
+    </AuthProvider>,
   )
 }
 
@@ -66,6 +75,9 @@ describe('Complete local vault workflow', () => {
       await user.clear(editPasswordField)
       await user.type(editPasswordField, 'synthetic-password-2')
       await user.click(within(editDialog).getByRole('button', { name: /^save$/i }))
+      // Radix restores pointer events on <body> only after the edit dialog has unmounted.
+      // Wait for that, or the next click fails with "pointer-events: none".
+      await waitForElementToBeRemoved(() => screen.queryByRole('dialog', { name: /edit login/i }))
 
       await user.click(await screen.findByText('Synthetic Example Bank'))
       const detailDialogAfterEdit = await screen.findByRole('dialog', { name: /synthetic example bank/i })

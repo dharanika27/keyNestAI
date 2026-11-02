@@ -4,6 +4,7 @@ import type { VaultRecord, VaultRecordInput, VaultSession } from '@keynest/share
 import { RecordForm } from '../components/RecordForm'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { RevealablePasswordField } from '../components/RevealablePasswordField'
+import { SyncPanel } from '../components/SyncPanel'
 import { toUserMessage } from '../lib/errorMessages'
 
 interface DashboardScreenProps {
@@ -22,6 +23,7 @@ export function DashboardScreen({ session, onLock }: DashboardScreenProps) {
   const [formError, setFormError] = useState<string | null>(null)
   const [pendingDelete, setPendingDelete] = useState<VaultRecord | null>(null)
   const [viewing, setViewing] = useState<VaultRecord | null>(null)
+  const [syncPanelOpen, setSyncPanelOpen] = useState(false)
 
   const refresh = useCallback(async () => {
     setLoadError(null)
@@ -82,6 +84,13 @@ export function DashboardScreen({ session, onLock }: DashboardScreenProps) {
           </button>
           <button
             type="button"
+            onClick={() => setSyncPanelOpen(true)}
+            className="rounded-md border border-slate-300 px-3 py-2 text-sm hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-700"
+          >
+            Sync &amp; publication
+          </button>
+          <button
+            type="button"
             onClick={onLock}
             className="rounded-md border border-slate-300 px-3 py-2 text-sm hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-700"
           >
@@ -91,7 +100,7 @@ export function DashboardScreen({ session, onLock }: DashboardScreenProps) {
       </header>
 
       <p className="mt-2 text-xs text-slate-500">
-        Stored only on this device — no backup or cross-device sync is enabled yet.
+        Stored encrypted on this device. Sync with your KeyNest account is manual and opt-in — see Sync &amp; publication.
       </p>
 
       <div className="mt-4">
@@ -177,6 +186,8 @@ export function DashboardScreen({ session, onLock }: DashboardScreenProps) {
         onConfirm={() => void handleDelete()}
         onCancel={() => setPendingDelete(null)}
       />
+
+      <SyncPanel session={session} open={syncPanelOpen} onClose={() => setSyncPanelOpen(false)} />
     </main>
   )
 }

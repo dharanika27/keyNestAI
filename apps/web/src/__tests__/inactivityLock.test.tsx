@@ -1,8 +1,22 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from '../App'
 import { VaultProvider } from '../vault/VaultContext'
+import { AuthProvider } from '../auth/AuthContext'
+import { SyncProvider } from '../sync/SyncContext'
+import { IndexedDbVaultRepository } from '../storage/indexedDbRepository'
+
+// Completes the one-time schema upgrade with real timers. The upgrade issues
+// sequential IndexedDB requests; under fake timers that advance with real time
+// (shouldAdvanceTime), fake-indexeddb deactivates the versionchange transaction
+// between requests, so the upgrade fails. Verified with a controlled experiment:
+// the same fresh upgrade succeeds under real timers and under manually advanced
+// fake timers, and fails only under shouldAdvanceTime. Real browsers do not use
+// fake timers, so this is a test-environment ordering accommodation.
+beforeAll(async () => {
+  await new IndexedDbVaultRepository().getOutboxOperations()
+})
 
 const SYNTHETIC_MASTER_PASSWORD = 'synthetic-master-password-for-tests'
 
@@ -33,9 +47,13 @@ describe('Inactivity lock — UI wiring', () => {
     async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
       render(
-        <VaultProvider>
-          <App />
-        </VaultProvider>,
+        <AuthProvider>
+          <SyncProvider>
+            <VaultProvider>
+              <App />
+            </VaultProvider>
+          </SyncProvider>
+        </AuthProvider>,
       )
 
       await screen.findByRole('heading', { name: /welcome to keynest ai/i })
@@ -64,9 +82,13 @@ describe('Inactivity lock — UI wiring', () => {
     async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
       render(
-        <VaultProvider>
-          <App />
-        </VaultProvider>,
+        <AuthProvider>
+          <SyncProvider>
+            <VaultProvider>
+              <App />
+            </VaultProvider>
+          </SyncProvider>
+        </AuthProvider>,
       )
 
       await screen.findByRole('heading', { name: /welcome to keynest ai/i })

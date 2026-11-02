@@ -28,7 +28,9 @@ const VaultContext = createContext<VaultContextValue | null>(null)
 
 // One repository instance for the app's lifetime; IndexedDB connections are
 // cheap to hold open and the repository itself holds no secret state.
-const repository = new IndexedDbVaultRepository()
+// Exported so SyncContext shares this same connection rather than opening a
+// second one.
+export const repository = new IndexedDbVaultRepository()
 
 const INACTIVITY_POLL_INTERVAL_MS = 5_000
 const ACTIVITY_EVENTS = ['mousemove', 'keydown', 'mousedown', 'scroll', 'touchstart'] as const

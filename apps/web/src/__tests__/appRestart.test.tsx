@@ -3,6 +3,8 @@ import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from '../App'
 import { VaultProvider } from '../vault/VaultContext'
+import { AuthProvider } from '../auth/AuthContext'
+import { SyncProvider } from '../sync/SyncContext'
 import { IndexedDbVaultRepository } from '../storage/indexedDbRepository'
 import { setActiveVaultId } from '../storage/activeVaultPointer'
 import { VaultSession } from '@keynest/shared'
@@ -10,11 +12,18 @@ import { VaultSession } from '@keynest/shared'
 const SYNTHETIC_MASTER_PASSWORD = 'synthetic-master-password-for-tests'
 const WORKFLOW_TIMEOUT_MS = 30_000
 
+// Matches main.tsx's provider nesting: DashboardScreen's sync panel calls useAuth() and
+// useSync() unconditionally (even while the panel dialog itself is closed), so both
+// providers are required ancestors here, not just VaultProvider.
 function renderApp() {
   return render(
-    <VaultProvider>
-      <App />
-    </VaultProvider>,
+    <AuthProvider>
+      <SyncProvider>
+        <VaultProvider>
+          <App />
+        </VaultProvider>
+      </SyncProvider>
+    </AuthProvider>,
   )
 }
 
