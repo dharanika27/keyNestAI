@@ -1,0 +1,31 @@
+# Dedicated, throwaway local dev/test Postgres for KeyNest AI's backend
+# ONLY. Deliberately isolated from any other Postgres instance that may
+# already be running on this machine:
+#   - a distinct container/volume name (keynest-api-postgres-dev)
+#   - a non-default host port (55432, not 5432) so it cannot collide with
+#     — or accidentally be confused with — an unrelated native PostgreSQL
+#     service on the standard port.
+# This compose file is never used against production data. Credentials
+# below are placeholder, dev-only defaults (overridable via a local,
+# gitignored .env) — never real credentials, per .gitignore / CLAUDE.md §4.
+services:
+  postgres:
+    image: postgres:17
+    container_name: keynest-api-postgres-dev
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-keynest}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-keynest_dev}
+    ports:
+      - "${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - keynest_api_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-keynest} -d ${POSTGRES_DB:-keynest_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  keynest_api_postgres_data:

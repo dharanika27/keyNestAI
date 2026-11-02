@@ -6,7 +6,7 @@ See `CLAUDE.md` for the full project mandate, phased implementation plan, and no
 
 ## Status
 
-Phase 0 (design) and Phase 1 (encrypted local vault engine — crypto module, vault session, CRUD, password generator, inactivity locking, in `packages/shared`) are complete. Phase 2 (web application, `apps/web`) delivers a working offline vault UI: create/unlock, add/edit/delete/search logins, password generator, reveal/copy with best-effort clipboard clearing, inactivity + explicit locking, and an IndexedDB-backed persistence layer with the same atomic compare-and-swap concurrency guarantees as the in-memory reference repository — verified via a real (not mocked) IndexedDB engine across two independent connections, simulating multi-tab use. Recovery-key setup, biometric unlock, backup, sync, family sharing, and the AI assistant are not yet implemented (later phases). See `docs/` for current design decisions and open questions, and the latest milestone report in conversation/commit history for exact test results.
+Phase 0 (design) and Phase 1 (encrypted local vault engine — crypto module, vault session, CRUD, password generator, inactivity locking, in `packages/shared`) are complete. Phase 2 (web application, `apps/web`) delivers a working offline vault UI: create/unlock, add/edit/delete/search logins, password generator, reveal/copy with best-effort clipboard clearing, inactivity + explicit locking, and an IndexedDB-backed persistence layer with the same atomic compare-and-swap concurrency guarantees as the in-memory reference repository — verified via a real (not mocked) IndexedDB engine across two independent connections, simulating multi-tab use. Phase 3 (backend, `services/api`) is in progress. Implemented and covered by the API test suite: account registration, login, refresh, and logout (Milestone 3.1); owner-scoped vault and legacy record endpoints with compare-and-swap writes (Milestone 3.2); the server-side sync change log with `POST /api/v1/vaults/{vault_id}/sync/push` and `GET …/sync/pull` (Phase 3.3); and request-size limits and per-user rate limits on record and sync routes. The web and mobile apps do not synchronize with the server yet, and the server has no retention or purge of sync history. Pull pages are not a cross-page snapshot. Recovery-key setup, biometric unlock, backup, family sharing, and the AI assistant are not yet implemented (later phases). See `services/api/README.md` for the API contract, limits, and known limitations. See `docs/` for current design decisions and open questions, and the latest milestone report in conversation/commit history for exact test results.
 
 ## Repository structure
 
@@ -19,7 +19,7 @@ keynest-ai/
 ├── packages/shared/          # Platform-agnostic crypto, schemas, conflict logic (TypeScript)
 ├── apps/web/                 # React + TS + Vite web app (Phase 2 — implemented)
 ├── apps/mobile/              # React Native + Expo app (created at its Phase 4 milestone)
-├── services/api/             # FastAPI backend (created at its Phase 3 milestone)
+├── services/api/             # FastAPI backend (Phase 3 — implemented; see services/api/README.md)
 ├── services/ai/              # LangChain/LangGraph AI service (created at its Phase 8 milestone)
 └── tests/                    # Integration, security, and fixture tests spanning workspaces
 ```
@@ -64,7 +64,18 @@ npm run typecheck --workspace apps/web
 npm run build --workspace apps/web
 ```
 
-Setup instructions for `apps/mobile`, `services/api`, and `services/ai` are added as each is created at its respective milestone.
+`services/api` (FastAPI backend, Phase 3). It uses its own Python virtual environment and requires the dedicated development PostgreSQL container:
+
+```
+docker compose -f services/api/docker-compose.yml up -d
+cd services/api
+./.venv/Scripts/python.exe -m pytest tests/test_app.py                                   # no database required
+./.venv/Scripts/python.exe -m pytest                                                     # full suite; needs the dev database
+```
+
+Full setup, API contract, limits, and known limitations are in `services/api/README.md`.
+
+Setup instructions for `apps/mobile` and `services/ai` are added as each is created at its respective milestone.
 
 ## Security
 
