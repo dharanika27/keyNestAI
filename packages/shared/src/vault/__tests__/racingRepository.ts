@@ -51,7 +51,12 @@ export class RaceInjectingRepository implements VaultRepository {
     return this.inner.listRecords(vaultId);
   }
 
-  deleteRecord(vaultId: string, recordId: string): Promise<void> {
-    return this.inner.deleteRecord(vaultId, recordId);
+  deleteRecord(
+    vaultId: string,
+    recordId: string,
+    expectedVersion: number,
+    deletedAt: number,
+  ): Promise<boolean> {
+    return this.inner.deleteRecord(vaultId, recordId, expectedVersion, deletedAt);
   }
 }

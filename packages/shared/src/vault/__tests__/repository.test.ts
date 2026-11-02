@@ -49,7 +49,7 @@ describe("InMemoryVaultRepository", () => {
     expect(await repo.getRecord("vault-B", "rec-1")).toEqual(envelopeB);
     expect(await repo.listRecords("vault-A")).toEqual([envelopeA]);
 
-    await repo.deleteRecord("vault-A", "rec-1");
+    await repo.deleteRecord("vault-A", "rec-1", 1, 2);
     expect(await repo.getRecord("vault-A", "rec-1")).toBeNull();
     expect(await repo.getRecord("vault-B", "rec-1")).toEqual(envelopeB);
   });
@@ -97,7 +97,7 @@ describe("InMemoryVaultRepository", () => {
     };
 
     await repo.saveRecordIfVersionMatches(envelopeV1, null);
-    await repo.deleteRecord("vault-1", "rec-1");
+    await repo.deleteRecord("vault-1", "rec-1", 1, 2);
 
     const envelopeV2 = { ...envelopeV1, version: 2, ciphertext: new Uint8Array([2]) };
     expect(await repo.saveRecordIfVersionMatches(envelopeV2, 1)).toBe(false);

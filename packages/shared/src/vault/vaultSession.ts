@@ -321,7 +321,11 @@ export class VaultSession {
       throw new RecordNotFoundError(`No record found for id ${id}.`);
     }
     this.assertStillUnlocked();
-    await this.repository.deleteRecord(this.vaultId, id);
+    const deletedAt = this.clock.now();
+    const deleted = await this.repository.deleteRecord(this.vaultId, id, envelope.version, deletedAt);
+    if (!deleted) {
+      throw new RecordConflictError(`Record ${id} was modified or deleted by a concurrent operation; refusing to delete.`);
+    }
   }
 
   /** Case-insensitive search over non-secret-adjacent fields already
@@ -338,6 +342,42 @@ export class VaultSession {
         (r.url?.toLowerCase().includes(needle) ?? false) ||
         (r.category?.toLowerCase().includes(needle) ?? false),
     );
+  }
+
+  /**
+   * Decrypts `envelope` and re-encrypts the same plaintext fields under a freshly generated
+   * record ID, version 1, with a new random nonce (encryptRecord always draws one) and the
+   * AEAD associated data for that new identity — the AAD binds the record ID
+   * (packages/shared/src/crypto/aad.ts), so a changed ID cannot reuse the original ciphertext
+   * and must be re-encrypted from the plaintext, not merely copied or re-tagged.
+   *
+   * Used only by conflict resolution's "keep both" strategy, to give one side of a diverged
+   * record a new identity so it can coexist with the server's copy under the original ID.
+   * The decrypted plaintext exists only in local variables for the duration of this call; it
+   * is never written to storage, logged, or returned anywhere but inside the new ciphertext.
+   * Requires an unlocked session; the vault key is wiped before returning, like every other
+   * method here.
+   */
+  async reencryptUnderNewId(envelope: EncryptedRecordEnvelope, now: number): Promise<EncryptedRecordEnvelope> {
+    const vaultKey = this.assertActiveAndGetKey();
+    try {
+      const record = await this.decryptRecord(envelope, vaultKey);
+      this.assertStillUnlocked();
+      const id = await generateId();
+      const renamed: VaultRecord = {
+        ...record,
+        id,
+        vaultId: this.vaultId,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const reencrypted = await this.encryptRecord(renamed, vaultKey);
+      this.assertStillUnlocked();
+      return reencrypted;
+    } finally {
+      await wipe(vaultKey);
+    }
   }
 
   private isInactivityExpired(): boolean {

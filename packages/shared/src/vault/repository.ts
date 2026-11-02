@@ -21,6 +21,77 @@ export interface EncryptedRecordEnvelope {
   ciphertext: Uint8Array;
 }
 
+export type SyncOperationKind = "upsert" | "delete";
+
+/** Per-vault pull position. `lastChangeSeq` is the highest server change
+ * sequence applied locally; `remoteCursor` is the opaque server cursor. */
+export interface SyncCheckpoint {
+  vaultId: string;
+  formatVersion: number;
+  lastSuccessfulSyncAt: number | null;
+  remoteCursor: string | null;
+  lastChangeSeq: number;
+  /** When the next pull may be attempted after a transient failure. Absent or null means none is scheduled. */
+  pullRetryAt?: number | null;
+  pullAttempts?: number;
+  /**
+   * Full-history verification pass. While `running` or `incomplete`, normal sync is paused
+   * for the vault. Only a `complete` pass whose scan started from sequence zero can grant
+   * candidate status. Absent or null means no pass has ever been started.
+   */
+  verification?: VerificationPassState | null;
+  /** The most recent pass that completed a full scan. Candidates are tied to it. */
+  lastCompletedPassId?: number | null;
+  /**
+   * The highest publication epoch number ever assigned to this vault. Monotonic and never
+   * reused, even across restarts — the next confirmation uses this plus one. Whether an
+   * epoch is currently active is not tracked here; it is derived from whether any
+   * `recordLineage` row for the vault is still `publishing` (see IndexedDbVaultRepository.
+   * confirmPublication), so there is one durable source of truth for that question.
+   */
+  lastPublicationEpoch?: number | null;
+  updatedAt: number;
+}
+
+export interface VerificationPassState {
+  passId: number;
+  status: "running" | "incomplete" | "complete" | "aborted";
+  /** Opaque cursor for the next page. Null means the scan has not started, or restarts from zero. */
+  cursor: string | null;
+  /** Highest change sequence applied by this pass. */
+  lastSeq: number;
+  /** Snapshot sequence established by the final page. Set only when complete. */
+  endSeq: number | null;
+  pages: number;
+  changes: number;
+  abortReason: string | null;
+  startedAt: number;
+}
+
+/** An unresolved divergence kept for user review. Both sides are stored as
+ * ciphertext only; nothing here is decrypted at the storage layer. */
+export interface ConflictRecord {
+  conflictId: string;
+  vaultId: string;
+  recordId: string;
+  localVersion: number;
+  remoteVersion: number | null;
+  detectedAt: number;
+  status: "unresolved";
+  source: "push" | "pull";
+  reason: string;
+  localCiphertext: Uint8Array | null;
+  remoteCiphertext: Uint8Array | null;
+  remoteDeletedAtMs: number | null;
+}
+
+export interface RecordTombstone {
+  vaultId: string;
+  recordId: string;
+  recordVersion: number;
+  deletedAt: number;
+}
+
 /**
  * Persistence seam. Implementations must be pure storage — they must not
  * make authorization, lock-state, or integrity decisions; that logic lives
@@ -73,7 +144,12 @@ export interface VaultRepository {
   ): Promise<boolean>;
   getRecord(vaultId: string, recordId: string): Promise<EncryptedRecordEnvelope | null>;
   listRecords(vaultId: string): Promise<EncryptedRecordEnvelope[]>;
-  deleteRecord(vaultId: string, recordId: string): Promise<void>;
+  deleteRecord(
+    vaultId: string,
+    recordId: string,
+    expectedVersion: number,
+    deletedAt: number,
+  ): Promise<boolean>;
 }
 
 export class InMemoryVaultRepository implements VaultRepository {
@@ -120,7 +196,16 @@ export class InMemoryVaultRepository implements VaultRepository {
     return Array.from(this.records.get(vaultId)?.values() ?? []);
   }
 
-  async deleteRecord(vaultId: string, recordId: string): Promise<void> {
-    this.records.get(vaultId)?.delete(recordId);
+  async deleteRecord(
+    vaultId: string,
+    recordId: string,
+    expectedVersion: number,
+    _deletedAt: number,
+  ): Promise<boolean> {
+    const vaultRecords = this.records.get(vaultId);
+    const current = vaultRecords?.get(recordId);
+    if (!current || current.version !== expectedVersion) return false;
+    vaultRecords?.delete(recordId);
+    return true;
   }
 }

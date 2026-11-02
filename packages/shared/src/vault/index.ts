@@ -2,7 +2,12 @@ export { SystemClock, type Clock } from "./clock.js";
 export { toLogSafeSummary, type VaultRecord, type VaultRecordInput, type VaultRecordLogSafeSummary } from "./types.js";
 export {
   InMemoryVaultRepository,
+  type ConflictRecord,
   type EncryptedRecordEnvelope,
+  type RecordTombstone,
+  type SyncCheckpoint,
+  type SyncOperationKind,
+  type VerificationPassState,
   type VaultMetadataRecord,
   type VaultRepository,
 } from "./repository.js";

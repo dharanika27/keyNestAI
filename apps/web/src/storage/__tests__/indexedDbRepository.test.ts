@@ -62,7 +62,7 @@ describe('IndexedDbVaultRepository', () => {
     expect(await repo.getRecord(vaultId, 'rec-1')).toEqual(envelope)
     expect(await repo.listRecords(vaultId)).toEqual([envelope])
 
-    await repo.deleteRecord(vaultId, 'rec-1')
+    expect(await repo.deleteRecord(vaultId, 'rec-1', 1, 2)).toBe(true)
     expect(await repo.getRecord(vaultId, 'rec-1')).toBeNull()
     expect(await repo.getRecord(otherVaultId, 'rec-1')).toEqual(otherEnvelope)
   })
@@ -91,6 +91,96 @@ describe('IndexedDbVaultRepository', () => {
 
     expect(await repo.saveRecordIfVersionMatches(envelopeV2, 1)).toBe(true)
     expect(await repo.getRecord(vaultId, 'rec-1')).toEqual(envelopeV2)
+  })
+
+  it('upgrades an existing V1 database without changing vault metadata or records', async () => {
+    const dbName = `keynest-v1-${Date.now()}-${Math.random()}`
+    const v1 = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(dbName, 1)
+      request.onupgradeneeded = () => {
+        const db = request.result
+        db.createObjectStore('vaultMetadata', { keyPath: 'vaultId' })
+        const records = db.createObjectStore('records', { keyPath: ['vaultId', 'id'] })
+        records.createIndex('byVaultId', 'vaultId')
+      }
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+
+    const metadata = {
+      vaultId: 'legacy-vault', formatVersion: 1,
+      kdfSalt: new Uint8Array([1]), kdfTier: 'desktop_moderate' as const,
+      wrappedVaultKey: new Uint8Array([2]), createdAt: 10,
+    }
+    const record = {
+      id: 'legacy-record', vaultId: 'legacy-vault', version: 3,
+      createdAt: 10, updatedAt: 20, ciphertext: new Uint8Array([3, 4]),
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = v1.transaction(['vaultMetadata', 'records'], 'readwrite')
+      tx.objectStore('vaultMetadata').put(metadata)
+      tx.objectStore('records').put(record)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+    v1.close()
+
+    const repo = new IndexedDbVaultRepository(dbName)
+    expect(await repo.getVaultMetadata('legacy-vault')).toEqual(metadata)
+    expect(await repo.getRecord('legacy-vault', 'legacy-record')).toEqual(record)
+    expect(await repo.listRecords('legacy-vault')).toEqual([record])
+  })
+
+  it('persists encrypted upsert and delete operations with stable operation IDs and no plaintext-key fields', async () => {
+    const repo = new IndexedDbVaultRepository()
+    const vaultId = uniqueVaultId()
+    const envelope = {
+      id: 'sync-record', vaultId, version: 1,
+      createdAt: 1, updatedAt: 2, ciphertext: new Uint8Array([9, 8, 7]),
+    }
+
+    expect(await repo.saveRecordIfVersionMatches(envelope, null)).toBe(true)
+    expect(await repo.saveRecordIfVersionMatches(envelope, null)).toBe(false)
+
+    const upsertOperations = await repo.getOutboxOperations()
+    const first = upsertOperations.find((operation) => operation.operationId === `upsert:${vaultId}:sync-record:1`)
+    expect(first).toBeDefined()
+    expect(first?.operationId).toBe(`upsert:${vaultId}:sync-record:1`)
+    expect(first?.state).toBe('pending')
+    expect(first?.ciphertext).toEqual(envelope.ciphertext)
+    expect(first).not.toHaveProperty('envelope')
+    expect(first).not.toHaveProperty('plaintextPassword')
+    expect(first).not.toHaveProperty('masterPassword')
+    expect(first).not.toHaveProperty('vaultKey')
+    expect(first).not.toHaveProperty('derivedKey')
+
+    expect(await repo.deleteRecord(vaultId, 'sync-record', 1, 3)).toBe(true)
+    const operations = await repo.getOutboxOperations()
+    expect(operations.filter((operation) => operation.operationId === `delete:${vaultId}:sync-record:1`)).toHaveLength(1)
+    expect((await repo.getTombstones(vaultId))[0]).toMatchObject({
+      vaultId, recordId: 'sync-record', recordVersion: 1, deletedAt: 3,
+    })
+  })
+
+  it('does not enqueue or alter data when a compare-and-swap precondition fails', async () => {
+    const repo = new IndexedDbVaultRepository()
+    const vaultId = uniqueVaultId()
+    const original = {
+      id: 'atomic-record', vaultId, version: 1,
+      createdAt: 1, updatedAt: 1, ciphertext: new Uint8Array([1]),
+    }
+    await repo.saveRecord(original)
+    const beforeCount = (await repo.getOutboxOperations()).length
+
+    expect(await repo.saveRecordIfVersionMatches(
+      { ...original, version: 2, ciphertext: new Uint8Array([2]) }, 99,
+    )).toBe(false)
+    expect(await repo.getRecord(vaultId, 'atomic-record')).toEqual(original)
+    expect(await repo.getOutboxOperations()).toHaveLength(beforeCount)
+
+    expect(await repo.deleteRecord(vaultId, 'atomic-record', 99, 4)).toBe(false)
+    expect(await repo.getRecord(vaultId, 'atomic-record')).toEqual(original)
+    expect((await repo.getTombstones(vaultId))).toEqual([])
   })
 
   it('serializes concurrent compare-and-swap writes from two separate connections (simulating two browser tabs) so exactly one wins', async () => {
