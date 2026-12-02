@@ -39,6 +39,8 @@ describe('Complete local vault workflow', () => {
       renderApp()
 
       // --- Create vault ---
+      await screen.findByRole('heading', { name: /set up this device/i })
+      await user.click(screen.getByRole('button', { name: /create a new vault instead/i }))
       expect(await screen.findByRole('heading', { name: /welcome to keynest ai/i })).toBeInTheDocument()
       await user.type(screen.getByLabelText(/^master password$/i), SYNTHETIC_MASTER_PASSWORD)
       await user.type(screen.getByLabelText(/confirm master password/i), SYNTHETIC_MASTER_PASSWORD)
@@ -114,6 +116,8 @@ describe('Complete local vault workflow', () => {
       const user = userEvent.setup()
       renderApp()
 
+      await screen.findByRole('heading', { name: /set up this device/i })
+      await user.click(screen.getByRole('button', { name: /create a new vault instead/i }))
       await screen.findByRole('heading', { name: /welcome to keynest ai/i })
       await user.type(screen.getByLabelText(/^master password$/i), SYNTHETIC_MASTER_PASSWORD)
       await user.type(screen.getByLabelText(/confirm master password/i), SYNTHETIC_MASTER_PASSWORD)

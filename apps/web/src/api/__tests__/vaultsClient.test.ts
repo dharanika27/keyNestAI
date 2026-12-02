@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { VaultMetadataRecord } from '@keynest/shared'
 import { AuthClient } from '../authClient'
-import { checkVaultRegistered, registerVault } from '../vaultsClient'
+import { checkVaultRegistered, fetchVaultMetadata, fetchVaultMetadataResult, listVaults, registerVault } from '../vaultsClient'
+import { encodeBase64 } from '@keynest/shared'
 
 const VAULT_ID = '0b6f0f2e-5c1a-4a3e-9f5b-2b1f4d6c7e8a'
 
@@ -91,6 +92,28 @@ describe('registerVault', () => {
   })
 })
 
+describe('listVaults', () => {
+  it('returns an empty list only for a confirmed empty account and rejects malformed listings', async () => {
+    const empty = clientWith(() => jsonResponse(200, []))
+    expect(await listVaults(empty.client)).toEqual([])
+
+    const valid = clientWith(() => jsonResponse(200, [{
+      id: VAULT_ID,
+      format_version: 1,
+      kdf_tier: 'desktop_moderate',
+      created_at_ms: 1_700_000_000_000,
+    }]))
+    expect(await listVaults(valid.client)).toEqual([{
+      vaultId: VAULT_ID,
+      kdfTier: 'desktop_moderate',
+      createdAt: 1_700_000_000_000,
+    }])
+
+    const malformed = clientWith(() => jsonResponse(200, [{ id: VAULT_ID, format_version: 2 }]))
+    expect(await listVaults(malformed.client)).toBeNull()
+  })
+})
+
 describe('checkVaultRegistered', () => {
   it('returns true on 200', async () => {
     const { client } = clientWith(() => jsonResponse(200, {
@@ -114,5 +137,70 @@ describe('checkVaultRegistered', () => {
   it('returns null on an unexpected server error rather than claiming unregistered', async () => {
     const { client } = clientWith(() => jsonResponse(500, { detail: 'boom' }))
     expect(await checkVaultRegistered(client, VAULT_ID)).toBeNull()
+  })
+})
+
+
+describe('fetchVaultMetadata — server metadata is untrusted input', () => {
+  function body(overrides: Record<string, unknown> = {}) {
+    return {
+      id: VAULT_ID, format_version: 1, kdf_tier: 'desktop_moderate',
+      kdf_salt_b64: encodeBase64(new Uint8Array(16).fill(1)),
+      wrapped_vault_key_b64: encodeBase64(new Uint8Array(73).fill(2)),
+      created_at_ms: 1_700_000_000_000, ...overrides,
+    }
+  }
+
+  it('returns well-formed metadata unchanged', async () => {
+    const { client } = clientWith(() => jsonResponse(200, body()))
+    expect(await fetchVaultMetadata(client, VAULT_ID)).toMatchObject({ vaultId: VAULT_ID, formatVersion: 1, kdfTier: 'desktop_moderate' })
+  })
+
+  it('rejects (null) a response for a different vault ID, an unknown format, an unknown KDF tier, or wrong-sized key material', async () => {
+    const bad: Record<string, unknown>[] = [
+      { id: '11111111-1111-4111-8111-111111111111' },
+      { format_version: 2 },
+      { kdf_tier: 'weak' },
+      { kdf_salt_b64: encodeBase64(new Uint8Array(8)) },
+      { wrapped_vault_key_b64: encodeBase64(new Uint8Array(72)) },
+      { created_at_ms: -1 },
+      { kdf_salt_b64: '!!not-base64!!' },
+    ]
+    for (const override of bad) {
+      const { client } = clientWith(() => jsonResponse(200, body(override)))
+      expect(await fetchVaultMetadata(client, VAULT_ID)).toBeNull()
+    }
+  })
+})
+
+describe('fetchVaultMetadataResult', () => {
+  function validBody() {
+    return {
+      id: VAULT_ID, format_version: 1, kdf_tier: 'desktop_moderate',
+      kdf_salt_b64: encodeBase64(new Uint8Array(16).fill(1)),
+      wrapped_vault_key_b64: encodeBase64(new Uint8Array(73).fill(2)),
+      created_at_ms: 1_700_000_000_000,
+    }
+  }
+
+  it('distinguishes a confirmed missing vault from an unavailable server', async () => {
+    const missing = clientWith(() => jsonResponse(404, { detail: 'Resource not found' }))
+    expect(await fetchVaultMetadataResult(missing.client, VAULT_ID)).toEqual({ status: 'not-found' })
+
+    const unavailable = clientWith(() => jsonResponse(503, { detail: 'busy' }))
+    expect(await fetchVaultMetadataResult(unavailable.client, VAULT_ID)).toEqual({ status: 'unavailable' })
+  })
+
+  it('refuses malformed metadata without returning key material', async () => {
+    const { client } = clientWith(() => jsonResponse(200, validBody()))
+    const result = await fetchVaultMetadataResult(client, VAULT_ID)
+    expect(result.status).toBe('found')
+    if (result.status === 'found') {
+      expect(result.metadata.kdfSalt).toHaveLength(16)
+      expect(result.metadata.wrappedVaultKey).toHaveLength(73)
+    }
+
+    const invalid = clientWith(() => jsonResponse(200, { ...validBody(), format_version: 2 }))
+    expect(await fetchVaultMetadataResult(invalid.client, VAULT_ID)).toEqual({ status: 'invalid-metadata' })
   })
 })

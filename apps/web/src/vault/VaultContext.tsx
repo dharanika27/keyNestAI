@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { VaultSession } from '@keynest/shared'
+import { VaultSession, type VaultMetadataRecord } from '@keynest/shared'
 import { IndexedDbVaultRepository } from '../storage/indexedDbRepository'
 import { clearActiveVaultId, getActiveVaultId, setActiveVaultId } from '../storage/activeVaultPointer'
 
@@ -19,6 +19,18 @@ export interface VaultContextValue {
    * encrypted data from IndexedDB — see UnlockScreen for the user-facing
    * explanation of what this does and doesn't do. */
   forgetVault: () => void
+  /**
+   * Adopts an existing vault's metadata (already fetched from the server by the caller via
+   * `fetchVaultMetadata`) onto this device, without creating any new key. Only ever reachable
+   * from the `'no-vault'` state, which by construction means this device has no active vault
+   * pointer yet — there is nothing local to overwrite. Writes the metadata into this
+   * device's own storage (keyed by `metadata.vaultId`; an unrelated vault's rows, if any
+   * exist in this browser's IndexedDB from a previously forgotten vault, are never read or
+   * touched) and transitions straight to the existing `'locked'` state, so the already-built,
+   * already-tested unlock() flow below — including its "incorrect master password"
+   * handling — takes over unchanged. No password is handled here.
+   */
+  joinVault: (metadata: VaultMetadataRecord) => Promise<void>
   /** Re-runs startup initialization after an `'error'` state (e.g. a
    * transient IndexedDB failure) instead of leaving the app stuck. */
   retryInit: () => void
@@ -31,6 +43,19 @@ const VaultContext = createContext<VaultContextValue | null>(null)
 // Exported so SyncContext shares this same connection rather than opening a
 // second one.
 export const repository = new IndexedDbVaultRepository()
+
+function bytesIdentical(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index])
+}
+
+function sameKeyMaterial(a: VaultMetadataRecord, b: VaultMetadataRecord): boolean {
+  return (
+    a.formatVersion === b.formatVersion &&
+    a.kdfTier === b.kdfTier &&
+    bytesIdentical(a.kdfSalt, b.kdfSalt) &&
+    bytesIdentical(a.wrappedVaultKey, b.wrappedVaultKey)
+  )
+}
 
 const INACTIVITY_POLL_INTERVAL_MS = 5_000
 const ACTIVITY_EVENTS = ['mousemove', 'keydown', 'mousedown', 'scroll', 'touchstart'] as const
@@ -145,6 +170,23 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       forgetVault() {
         clearActiveVaultId()
         setState({ status: 'no-vault' })
+      },
+      async joinVault(metadata: VaultMetadataRecord) {
+        if (state.status !== 'no-vault') {
+          throw new Error('joinVault() is only valid from the no-vault state.')
+        }
+        // A previously forgotten vault's data stays in IndexedDB. Re-adopting the same vault
+        // is fine only if the incoming key material is byte-identical; a different salt or
+        // wrapped key would silently replace the local copy and make its records undecryptable.
+        const existing = await repository.getVaultMetadata(metadata.vaultId)
+        if (existing !== null && !sameKeyMaterial(existing, metadata)) {
+          throw new Error(
+            'This device already holds different key data for this vault. Joining was stopped so nothing local is overwritten.',
+          )
+        }
+        if (existing === null) await repository.saveVaultMetadata(metadata)
+        setActiveVaultId(metadata.vaultId)
+        setState({ status: 'locked', vaultId: metadata.vaultId })
       },
       retryInit() {
         setInitAttempt((n) => n + 1)

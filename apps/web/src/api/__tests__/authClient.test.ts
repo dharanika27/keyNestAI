@@ -39,6 +39,33 @@ describe('AuthClient', () => {
     expect(window.localStorage.getItem('keynest_refresh')).toBeNull()
   })
 
+  it('sends the same stable device_id on login, refresh, and logout (Milestone 6.1)', async () => {
+    const bodiesSent: Record<string, unknown>[] = []
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input)
+      if (typeof init?.body === 'string') bodiesSent.push(JSON.parse(init.body) as Record<string, unknown>)
+      if (path.endsWith('/login')) return jsonResponse(200, tokens)
+      if (path.endsWith('/refresh')) return jsonResponse(200, tokens)
+      if (path.endsWith('/logout')) return jsonResponse(204)
+      throw new Error(`Unexpected path: ${path}`)
+    }) as unknown as typeof fetch
+
+    const client = new AuthClient({ fetchImpl })
+    await client.login({ email: user.email, password: 'synthetic-password-long' })
+    await client.refresh()
+    await client.logout()
+
+    expect(bodiesSent).toHaveLength(3)
+    const deviceIds = bodiesSent.map((body) => body.device_id)
+    expect(deviceIds.every((id) => typeof id === 'string' && id.length > 0)).toBe(true)
+    expect(new Set(deviceIds).size).toBe(1)
+    // The master password and account password never travel alongside device_id, or at all
+    // beyond the one login call that needs the account password.
+    expect(bodiesSent[0]).not.toHaveProperty('vault_key')
+    expect(bodiesSent[1]).not.toHaveProperty('password')
+    expect(bodiesSent[2]).not.toHaveProperty('password')
+  })
+
   it('clears authentication state and pauses remote sync after refresh failure', async () => {
     const fetchImpl = vi.fn(async () => jsonResponse(401, { detail: 'Invalid refresh token' })) as unknown as typeof fetch
     const client = new AuthClient({ fetchImpl })

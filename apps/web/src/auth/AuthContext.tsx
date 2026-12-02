@@ -10,9 +10,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     error: null,
   })
 
-  useEffect(() => authClient.onRemoteStatusChange((remotePaused) => {
-    setState((current) => ({ ...current, remotePaused }))
-  }), [])
+  useEffect(() => {
+    const removeRemoteListener = authClient.onRemoteStatusChange((remotePaused) => {
+      setState((current) => ({ ...current, remotePaused }))
+    })
+    const removeInvalidatedListener = authClient.onSessionInvalidated(() => {
+      setState((current) => ({
+        ...current,
+        status: 'anonymous',
+        user: null,
+        remotePaused: true,
+        error: 'Your account session has expired or this device was revoked. Sign in again to sync. Your encrypted local vault data remains on this device.',
+      }))
+    })
+    return () => {
+      removeRemoteListener()
+      removeInvalidatedListener()
+    }
+  }, [])
 
   const value = useMemo<AuthContextValue>(() => ({
     ...state,
@@ -36,7 +51,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setState((current) => ({ ...current, status: 'authenticated', user, remotePaused: false }))
         return user
       } catch (error) {
-        if (error instanceof ApiError) setState((current) => ({ ...current, status: 'anonymous', user: null, remotePaused: true, error: error.message }))
+        if (error instanceof ApiError) {
+          authClient.clearSession()
+          const message = error.status === 403
+            ? 'This device has been revoked and cannot sign in again. Your encrypted local vault data remains on this device.'
+            : error.status === 401
+              ? 'The email or account password was not accepted.'
+              : error.message
+          setState((current) => ({ ...current, status: 'anonymous', user: null, remotePaused: true, error: message }))
+        }
         throw error
       }
     },
@@ -56,12 +79,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return tokens
       } catch (error) {
         if (error instanceof ApiError) {
+          const sessionStillAvailable = authClient.getAccessToken() !== null && error.status !== 401 && error.status !== 403
           setState((current) => ({
             ...current,
-            status: 'anonymous',
-            user: null,
+            status: sessionStillAvailable ? 'authenticated' : 'anonymous',
+            user: sessionStillAvailable ? current.user : null,
             remotePaused: true,
-            error: error.message,
+            error: error.status === 401 || error.status === 403
+              ? 'Your account session has expired or this device was revoked. Sign in again to sync. Your encrypted local vault data remains on this device.'
+              : error.message,
           }))
         }
         throw error

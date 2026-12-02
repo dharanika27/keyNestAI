@@ -1,5 +1,7 @@
 # KeyNest AI — Offline & Synchronization Design
 
+Status note: this document began as a design proposal. The current client and API behavior through Phase 6, Milestone 6.6 is summarized in section 18; where the earlier proposal says a capability is future work, use that implementation-status section for what is built today.
+
 ## 1. Scope and offline-first guarantee
 
 This document defines Phase 3.3, Milestone 4: Sync Protocol Design and API Contract. It is a design-and-test-planning milestone only. It does not implement uploads, downloads, conflict resolution, device enrollment, cloud synchronization, or a background sync worker.
@@ -303,8 +305,9 @@ If a record is deleted while a download is running:
 
 Sync endpoints require the existing short-lived bearer access token.
 
-- `401` means the access token is expired, missing, revoked, or invalid. The client stops mutations, refreshes credentials, and retries each operation with the same operation ID only after a valid session is established.
-- `403` is reserved for an authenticated user lacking vault access.
+- For sync endpoints, HTTP 401 means the bearer token is missing, expired, or invalid. If refresh is rejected, remote actions stop and the durable outbox remains queued until the user signs in again.
+- Device revocation immediately blocks future refreshes and new sign-ins for that device. An already-issued bearer access token remains valid until its natural expiry (configured to a maximum of 900 seconds / 15 minutes); after expiry, protected sync requests return HTTP 401. Revocation does not erase encrypted IndexedDB data already stored on that device.
+- For sync endpoints, HTTP 403 means an authenticated user lacks vault access. The login endpoint also uses HTTP 403 to report a revoked device ID, distinct from incorrect account credentials.
 - `404` means vault or record discovery must not leak cross-user existence; sync clients follow the same generic not-found behavior.
 - `409` is a version or operation-ID conflict, not an authentication failure.
 - `422` means request validation failed; the client does not rewrite or reuse an operation ID for a corrected payload until the operation is durably updated locally.
@@ -406,3 +409,27 @@ These questions must not weaken ownership checks, exact-operation replay, per-re
 **Consequences to accept:** other clients can observe an accepted operation before a rejected operation in the same batch is resolved, and a reader cannot see an atomic batch. These consequences are acceptable because every operation is independently validated against its own base version, and no accepted change is ever rolled back by a later rejection.
 
 **Not decided here:** whether the HTTP status should stay an aggregate 409, or move to per-result statuses. The current aggregate status is kept, and changing it would be a separate API decision.
+## 18. Current implementation status through Phase 6, Milestone 6.6
+
+The earlier sections describe the original design and include proposed API and migration work. The current implementation uses the established sync API and local IndexedDB schema; Milestones 6.5–6.6 introduced no backend contract, database migration, or cryptographic behavior change.
+
+### Device onboarding and joining
+
+- An anonymous first device can create a local vault without creating an account. Account sign-in is optional and is used to discover vault metadata owned by that account.
+- A signed-in device sees a confirmed empty state only after a successful list response. Offline, authentication, server, or malformed-response failures are reported separately and can be retried.
+- Joining is an explicit action on one listed vault. The client fetches and validates full metadata for that vault ID, stores the existing metadata locally, and enters the normal locked/unlock flow. It does not create or register a vault as a side effect.
+- The master password is entered only into the local unlock flow. A wrong password leaves the joined vault locked. The backend receives neither the master password nor the vault key.
+- Rejoining a forgotten vault is refused if the local IndexedDB metadata for that ID has different key material. Switching away from a current local vault requires explicit confirmation and clears only the active pointer; old metadata, encrypted records, tombstones, and outbox rows remain intact.
+
+### Retry, conflicts, deletions, and recovery
+
+- Ordinary sync resumes from the locally persisted cursor. The coordinator commits each successfully applied page together with its cursor; an interrupted run can restart without duplicating or skipping acknowledged pages. Stable operation IDs remain in the durable outbox until acknowledged.
+- Tombstones travel through the same versioned change log as live records and prevent stale upserts from resurrecting deleted IDs. Deleted data is recoverable only while the relevant local conflict/tombstone history remains available; revocation does not erase device-local data.
+- Conflict actions are offered only when the current lineage and local version still match the stored conflict and no dependent outbox operation exists. The repository rechecks those conditions in the same IndexedDB transaction that resolves the conflict.
+- A native-family pull conflict that depends on a pending local operation stays visible but has no resolution controls. The user must sync the local operation so the server can return a source-validated push conflict; the client does not broaden pull eligibility from the conflict alone.
+
+### Device revocation and remaining access
+
+Device listing and revocation are account-scoped. Revocation prevents the device from refreshing its token or signing in again under the revoked device ID. A bearer token already issued to that device remains valid until its natural expiry, at most 900 seconds (15 minutes) under the current settings. After that, protected sync requests are rejected. The UI states both this delay and the fact that encrypted local data is not erased.
+
+The 6.6 web workflow tests use mocked transport for discovery, UI, and IndexedDB failures. API device tests use the dedicated Docker Postgres and FastAPI application; live two-device sync and concurrency coverage is reported separately in the milestone validation.

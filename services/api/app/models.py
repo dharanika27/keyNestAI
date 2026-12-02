@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     LargeBinary,
+    PrimaryKeyConstraint,
     SmallInteger,
     String,
     UniqueConstraint,
@@ -62,6 +63,44 @@ class RefreshToken(Base):
         PGUUID(as_uuid=True),
         ForeignKey("refresh_tokens.id", ondelete="SET NULL"),
         nullable=True,
+    )
+    # Nullable: a token issued without a device_id (an older client, or a caller that never
+    # sent one) is revocable only in bulk via logout, exactly as before this column existed.
+    device_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["user_id", "device_id"],
+            ["devices.owner_user_id", "devices.device_id"],
+            ondelete="SET NULL",
+            name="refresh_tokens_user_device_fkey",
+        ),
+    )
+
+
+class Device(Base):
+    """One (account, client-generated device identifier) pair.
+
+    device_id is chosen and persisted by the client (apps/web/src/lib/deviceId.ts), not the
+    server — it is an opaque label, not a credential. Scoping every row by owner_user_id
+    means the same device_id string can be used independently, with no interference, by
+    different accounts (e.g. two accounts signed into the same browser installation at
+    different times) — see Milestone 6.1 notes in docs/security-test-plan.md.
+    """
+
+    __tablename__ = "devices"
+
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    device_id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("owner_user_id", "device_id"),
     )
 
 

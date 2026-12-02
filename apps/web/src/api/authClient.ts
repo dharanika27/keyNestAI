@@ -1,3 +1,5 @@
+import { getOrCreateDeviceId } from '../lib/deviceId'
+
 export interface RegisterRequest {
   email: string
   password: string
@@ -6,6 +8,14 @@ export interface RegisterRequest {
 export interface LoginRequest {
   email: string
   password: string
+}
+
+interface LoginWireRequest extends LoginRequest {
+  device_id: string
+}
+
+interface DeviceScopedWireRequest {
+  device_id: string
 }
 
 export interface UserResponse {
@@ -41,21 +51,48 @@ export class ApiError extends Error {
 
 interface AuthClientOptions {
   fetchImpl?: typeof fetch
+  /**
+   * Overrides the per-installation device ID this client sends on login/refresh, instead of
+   * `getOrCreateDeviceId()`'s own `window.localStorage`-backed lookup. Production code never
+   * sets this — the browser-persisted ID is exactly what's wanted there. It exists so a test
+   * simulating several independent devices in one process (which has no real, separate
+   * browser storage per "device") can give each one its own stable identity; without it,
+   * `getOrCreateDeviceId()`'s fallback (triggered by `window` not existing outside a browser)
+   * would mint a fresh random ID on every single call, breaking the "stable per installation"
+   * invariant Milestone 6.1's device tracking depends on.
+   */
+  deviceId?: string
 }
 
 export class AuthClient {
   private accessToken: string | null = null
   private refreshPromise: Promise<TokenResponse> | null = null
   private readonly fetchImpl: typeof fetch
+  private readonly deviceIdOverride: string | undefined
   private readonly remoteListeners = new Set<(paused: boolean) => void>()
+  private readonly invalidatedListeners = new Set<() => void>()
 
   constructor(options: AuthClientOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
+    this.deviceIdOverride = options.deviceId
+  }
+
+  private resolveDeviceId(): string {
+    return this.deviceIdOverride ?? getOrCreateDeviceId()
   }
 
   onRemoteStatusChange(listener: (paused: boolean) => void): () => void {
     this.remoteListeners.add(listener)
     return () => this.remoteListeners.delete(listener)
+  }
+
+  onSessionInvalidated(listener: () => void): () => void {
+    this.invalidatedListeners.add(listener)
+    return () => this.invalidatedListeners.delete(listener)
+  }
+
+  private notifySessionInvalidated() {
+    for (const listener of this.invalidatedListeners) listener()
   }
 
   private setRemotePaused(paused: boolean) {
@@ -172,9 +209,10 @@ export class AuthClient {
   }
 
   async login(payload: LoginRequest): Promise<TokenResponse> {
+    const wirePayload: LoginWireRequest = { ...payload, device_id: this.resolveDeviceId() }
     const { data } = await this.requestRaw<TokenResponse>('/api/v1/auth/login', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(wirePayload),
     })
     if (!data) throw new ApiError('Login returned an empty response.', 0)
     this.setAccessToken(data.access_token)
@@ -190,9 +228,10 @@ export class AuthClient {
   refresh(): Promise<TokenResponse> {
     if (this.refreshPromise) return this.refreshPromise
 
+    const wirePayload: DeviceScopedWireRequest = { device_id: this.resolveDeviceId() }
     this.refreshPromise = this.requestRaw<TokenResponse>('/api/v1/auth/refresh', {
       method: 'POST',
-      body: '{}',
+      body: JSON.stringify(wirePayload),
     }).then(({ data }) => {
       if (!data) throw new ApiError('Refresh returned an empty response.', 0)
       this.setAccessToken(data.access_token)
@@ -200,7 +239,10 @@ export class AuthClient {
     }).catch((error: unknown) => {
       // Only a rejected refresh credential ends the session. Network failures, 429, and
       // 5xx are transient: the session is kept, so the caller can retry later.
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) this.clearSession()
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        this.clearSession()
+        this.notifySessionInvalidated()
+      }
       throw error instanceof ApiError
         ? error
         : new ApiError('Unable to refresh the session.', 0, 'authentication')
@@ -221,10 +263,13 @@ export class AuthClient {
       }
     }
 
+    // Scoped to this device: signing out here must not end every other device's session
+    // (services/api's logout revokes everything only when no device_id is sent).
+    const wirePayload: DeviceScopedWireRequest = { device_id: this.resolveDeviceId() }
     try {
       await this.authorizedRequest('/api/v1/auth/logout', {
         method: 'POST',
-        body: '{}',
+        body: JSON.stringify(wirePayload),
       })
     } finally {
       this.clearSession()

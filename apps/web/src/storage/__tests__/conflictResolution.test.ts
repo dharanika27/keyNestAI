@@ -103,6 +103,36 @@ async function makeRemoteKnownDivergedConflict(
   return `pull:${VAULT}:${recordId}:${remoteVersion}`
 }
 
+/** Creates an ordinary record the normal way (saveRecordIfVersionMatches, exactly what
+ * VaultSession.addRecord/updateRecord call — native lineage, a real outbox entry with no
+ * `origin`), then has the server reject its push — the everyday "another device already
+ * changed this record" case. Unlike makePublishBlockedConflict, this never touches
+ * verification or publication: the record's lineage stays `native` throughout, which is
+ * exactly the case Milestone 6.5 found had no resolution path. Returns the conflict ID. */
+async function makeNativePushConflict(
+  repo: IndexedDbVaultRepository,
+  recordId: string,
+  localVersion: number,
+  localFill: number,
+  remoteVersion: number,
+  remoteFill: number | null,
+  remoteDeletedAtMs: number | null = null,
+): Promise<string> {
+  await repo.saveRecordIfVersionMatches(envelope(recordId, localVersion, localFill), localVersion > 1 ? localVersion - 1 : null)
+  const operationId = upsertOperationId(VAULT, recordId, localVersion)
+  await repo.markInFlight(VAULT, [operationId])
+  await repo.applyPushOutcomes(VAULT, [{
+    action: 'reject', operationId, reason: 'conflict',
+    remote: {
+      recordVersion: remoteVersion, formatVersion: remoteFill === null ? null : 1,
+      createdAtMs: remoteFill === null ? null : 1, updatedAtMs: remoteFill === null ? null : 2,
+      deletedAtMs: remoteDeletedAtMs,
+      ciphertextB64: remoteFill === null ? null : encodeBase64(new Uint8Array(41).fill(remoteFill)),
+    },
+  }], 3000)
+  return `push:${operationId}`
+}
+
 describe('resolveConflict — keep-remote', () => {
   it('applies the remote upsert under the original ID for a publishBlocked conflict', async () => {
     const { name, repo } = await freshRepo()
@@ -337,5 +367,180 @@ describe('resolveConflict — preserves unrelated records and pending operations
     expect((await repo.getLineage(VAULT, unrelated))?.state).toBe('native')
     const row = (await repo.getOutboxOperations()).find((op) => op.operationId === unrelatedOp)
     expect(row).toMatchObject({ state: 'pending' })
+  })
+})
+
+// Milestone 6.5 regression: a security/correctness review found that an ordinary, already-
+// synced (native-lineage) record's push conflict — the everyday "two devices both edited
+// this record" case — could be detected but never resolved: resolveConflict always refused
+// it with 'lineage-mismatch', because the resolution gate only recognized the legacy
+// publication pipeline's `publishBlocked` state. Fixed in conflictResolutionPlan.ts's
+// isExpectedLineageState. These tests cover the original failure and all three strategies
+// against a native-origin conflict, using the exact same execution path (resolveConflict)
+// already proven above for publishBlocked/remoteKnownDiverged conflicts.
+describe('resolveConflict — native-origin push conflicts (Milestone 6.5 fix)', () => {
+  it('REGRESSION: a native record’s push conflict is no longer refused with lineage-mismatch', async () => {
+    const { repo } = await freshRepo()
+    const id = uuidFor('native-regression')
+    const conflictId = await makeNativePushConflict(repo, id, 1, 1, 1, 9)
+
+    expect((await repo.getLineage(VAULT, id))?.state).toBe('native')
+    const result = await repo.resolveConflict(VAULT, conflictId, 'keep-remote', 4000)
+
+    expect(result).toEqual({ status: 'resolved', recordId: id })
+  })
+
+  it('keep-local: proposes the local content as a fresh update, lineage stays native, and the terminal rejected baseline is removed', async () => {
+    const { repo } = await freshRepo()
+    const id = uuidFor('native-keep-local')
+    const conflictId = await makeNativePushConflict(repo, id, 1, 5, 3, 9)
+
+    const result = await repo.resolveConflict(VAULT, conflictId, 'keep-local', 4000)
+
+    expect(result).toEqual({ status: 'resolved', recordId: id })
+    // Re-proposed at remoteVersion(3) + 1 = 4 — the server adjudicates this exactly like any
+    // other edit, and can reject it again if the remote has moved on even further since.
+    expect((await repo.getRecord(VAULT, id))?.version).toBe(4)
+    expect((await repo.getRecord(VAULT, id))?.ciphertext).toEqual(new Uint8Array(41).fill(5))
+    expect((await repo.getLineage(VAULT, id))?.state).toBe('native')
+    const outbox = await repo.getOutboxOperations()
+    expect(outbox.map((row) => row.operationId)).toEqual([upsertOperationId(VAULT, id, 4)])
+    expect(outbox[0]).toMatchObject({ state: 'pending' })
+    expect(await repo.getConflictRecords()).toEqual([])
+  })
+
+  it('keep-remote: mirrors the remote content under the original ID and moves lineage to remoteKnown', async () => {
+    const { repo } = await freshRepo()
+    const id = uuidFor('native-keep-remote')
+    const conflictId = await makeNativePushConflict(repo, id, 1, 1, 1, 9)
+
+    const result = await repo.resolveConflict(VAULT, conflictId, 'keep-remote', 4000)
+
+    expect(result).toEqual({ status: 'resolved', recordId: id })
+    expect((await repo.getRecord(VAULT, id))?.ciphertext).toEqual(new Uint8Array(41).fill(9))
+    expect((await repo.getLineage(VAULT, id))?.state).toBe('remoteKnown')
+    expect(await repo.getOutboxOperations()).toEqual([])
+    expect(await repo.getConflictRecords()).toEqual([])
+  })
+
+  it('keep-both: mirrors the remote under the original ID and writes the precomputed envelope as a new native record, with a fresh nonce/identity from the caller', async () => {
+    const { repo } = await freshRepo()
+    const id = uuidFor('native-keep-both')
+    const conflictId = await makeNativePushConflict(repo, id, 1, 6, 1, 9)
+    const newId = uuidFor('native-keep-both-new')
+    // Standing in for VaultSession.reencryptUnderNewId's real output: a brand-new record ID
+    // and (in production) a freshly drawn AEAD nonce — this storage layer never generates
+    // either itself, by design, so the test supplies one precomputed, as the real caller must.
+    const duplicated = envelope(newId, 1, 6)
+
+    const result = await repo.resolveConflict(VAULT, conflictId, 'keep-both', 4000, duplicated)
+
+    expect(result).toEqual({ status: 'resolved', recordId: id, newRecordId: newId })
+    expect((await repo.getRecord(VAULT, id))?.ciphertext).toEqual(new Uint8Array(41).fill(9))
+    expect((await repo.getLineage(VAULT, id))?.state).toBe('remoteKnown')
+    expect(await repo.getRecord(VAULT, newId)).toEqual(duplicated)
+    expect((await repo.getLineage(VAULT, newId))?.state).toBe('native')
+    const outbox = await repo.getOutboxOperations()
+    expect(outbox.map((row) => row.operationId)).toEqual([upsertOperationId(VAULT, newId, 1)])
+    expect(await repo.getConflictRecords()).toEqual([])
+  })
+
+  it('still refuses a native push conflict with a later pending outbox operation (has-later-operation)', async () => {
+    const { name, repo } = await freshRepo()
+    const id = uuidFor('native-has-later-op')
+    const conflictId = await makeNativePushConflict(repo, id, 1, 1, 1, 9)
+    // An independent later-queued operation for the same record, exactly like the existing
+    // remoteKnownDiverged test above — without touching the live record, which must still
+    // match the conflict's own snapshot for this to isolate has-later-operation specifically.
+    const db = await openRaw(name)
+    await putRows(db, 'syncOutbox', [{
+      operationId: `upsert:${VAULT}:${id}:99`, vaultId: VAULT, recordId: id, kind: 'upsert', recordVersion: 99,
+      enqueueSeq: 999, state: 'pending', createdAtMs: 1, updatedAtMs: 1, deletedAtMs: null,
+      ciphertext: new Uint8Array(41), attemptCount: 0, lastAttemptAt: null, nextAttemptAt: null,
+      lastError: null, reviewReason: null,
+    }])
+    db.close()
+
+    const result = await repo.resolveConflict(VAULT, conflictId, 'keep-remote', 4000)
+
+    expect(result).toEqual({ status: 'refused', reason: 'has-later-operation' })
+    expect(await repo.getConflictRecords()).toHaveLength(1)
+  })
+
+  it('still refuses a stale native conflict whose local content has since changed', async () => {
+    const { repo } = await freshRepo()
+    const id = uuidFor('native-stale-local')
+    const conflictId = await makeNativePushConflict(repo, id, 1, 1, 1, 9)
+    // Directly overwrite the live record so it no longer matches what the conflict recorded,
+    // without going through the normal versioned write path.
+    await repo.saveRecord(envelope(id, 1, 42))
+
+    const result = await repo.resolveConflict(VAULT, conflictId, 'keep-remote', 4000)
+
+    expect(result).toEqual({ status: 'refused', reason: 'stale-local' })
+  })
+})
+
+// Milestone 6.5 security-review follow-ups: a second, pull-sourced conflict can sit beside a
+// native push conflict (an unrelated remote change arrives while the push conflict is
+// pending). Mirroring the older remote side must not install stale data, and the orphaned
+// pull conflict must not stay permanently unresolvable.
+async function addPullChangeFor(repo: IndexedDbVaultRepository, recordId: string, version: number, fill: number, seq: number): Promise<void> {
+  const change: SyncWirePullChange = {
+    change_seq: seq, kind: 'upsert', record_id: recordId, version, base_version: version - 1, operation_id: `remote-op-${seq}`,
+    format_version: 1, created_at_ms: 1, updated_at_ms: 2, deleted_at_ms: null,
+    ciphertext_b64: encodeBase64(new Uint8Array(41).fill(fill)),
+  }
+  await repo.applyPullPage(VAULT, { snapshot_seq: seq, cursor: `c${seq}`, changes: [change], has_more: false, end_of_stream: true }, 3500)
+}
+
+describe('resolveConflict — native push conflict beside a pull conflict (security-review follow-ups)', () => {
+  it('refuses keep-remote/keep-both with stale-remote when another conflict carries newer remote evidence, but keep-local still works', async () => {
+    const { repo } = await freshRepo()
+    const id = uuidFor('beside-newer')
+    const pushId = await makeNativePushConflict(repo, id, 1, 1, 5, 9)
+    await addPullChangeFor(repo, id, 7, 11, 20)
+    const conflicts = await repo.getConflictRecords()
+    expect(conflicts.map((c) => c.conflictId).sort()).toEqual([pushId, `pull:${VAULT}:${id}:7`].sort())
+
+    expect(await repo.resolveConflict(VAULT, pushId, 'keep-remote', 4000)).toEqual({ status: 'refused', reason: 'stale-remote' })
+    expect(await repo.resolveConflict(VAULT, pushId, 'keep-both', 4000, envelope(uuidFor('beside-new'), 1, 1)))
+      .toEqual({ status: 'refused', reason: 'stale-remote' })
+    expect(await repo.getConflictRecords()).toHaveLength(2)
+
+    // keep-local proposes v6 against the server, which re-adjudicates. The newer pull
+    // conflict (remote v7) is never discarded by it.
+    expect(await repo.resolveConflict(VAULT, pushId, 'keep-local', 4000)).toEqual({ status: 'resolved', recordId: id })
+    expect((await repo.getConflictRecords()).map((c) => c.conflictId)).toEqual([`pull:${VAULT}:${id}:7`])
+  })
+
+  it('removes a pull conflict whose remote evidence is not newer than the resolved push conflict, and only that', async () => {
+    const { repo } = await freshRepo()
+    const id = uuidFor('beside-older')
+    const pushId = await makeNativePushConflict(repo, id, 1, 1, 8, 9)
+    await addPullChangeFor(repo, id, 6, 11, 20)
+    expect(await repo.getConflictRecords()).toHaveLength(2)
+
+    expect(await repo.resolveConflict(VAULT, pushId, 'keep-remote', 4000)).toEqual({ status: 'resolved', recordId: id })
+
+    expect(await repo.getConflictRecords()).toEqual([])
+    expect((await repo.getRecord(VAULT, id))?.version).toBe(8)
+  })
+
+  it('keep-both refuses a duplicate that reuses the original ID, an existing record ID, or another vault, writing nothing', async () => {
+    const { repo } = await freshRepo()
+    const id = uuidFor('dup-guard')
+    const other = uuidFor('dup-other')
+    const pushId = await makeNativePushConflict(repo, id, 1, 6, 1, 9)
+    await repo.saveRecord(envelope(other, 1, 3))
+
+    await expect(repo.resolveConflict(VAULT, pushId, 'keep-both', 4000, envelope(id, 1, 6))).rejects.toThrow(/new record/)
+    await expect(repo.resolveConflict(VAULT, pushId, 'keep-both', 4000, envelope(other, 1, 6))).rejects.toThrow(/new record/)
+    await expect(repo.resolveConflict(VAULT, pushId, 'keep-both', 4000, { ...envelope(uuidFor('dup-x'), 1, 6), vaultId: 'other-vault' }))
+      .rejects.toThrow(/new record/)
+
+    expect(await repo.getConflictRecords()).toHaveLength(1)
+    expect((await repo.getRecord(VAULT, other))?.ciphertext).toEqual(new Uint8Array(41).fill(3))
+    expect((await repo.getRecord(VAULT, id))?.ciphertext).toEqual(new Uint8Array(41).fill(6))
   })
 })

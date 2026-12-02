@@ -1,11 +1,11 @@
 import { useVault } from './vault/VaultContext'
-import { CreateVaultScreen } from './screens/CreateVaultScreen'
+import { VaultOnboardingScreen } from './screens/VaultOnboardingScreen'
 import { UnlockScreen } from './screens/UnlockScreen'
 import { DashboardScreen } from './screens/DashboardScreen'
 import { ErrorScreen } from './screens/ErrorScreen'
 
 export default function App() {
-  const { state, createVault, unlock, lock, forgetVault, retryInit } = useVault()
+  const { state, createVault, unlock, lock, forgetVault, joinVault, retryInit } = useVault()
 
   switch (state.status) {
     case 'loading':
@@ -17,7 +17,7 @@ export default function App() {
         </main>
       )
     case 'no-vault':
-      return <CreateVaultScreen onCreate={createVault} />
+      return <VaultOnboardingScreen onCreate={createVault} onJoin={joinVault} />
     case 'locked':
       return <UnlockScreen onUnlock={unlock} onForget={forgetVault} />
     case 'unlocked':

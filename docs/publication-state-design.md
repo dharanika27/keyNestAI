@@ -373,7 +373,7 @@ No separate "cancellation in progress" state is persisted. The operation is natu
 
 ## 17. Implementation status: conflict resolution
 
-Implemented: the three approved strategies (keep local, keep remote, keep both) for both conflict sources (`publishBlocked` from a push rejection, `remoteKnownDiverged` from a pull divergence), per §8.3. Not implemented: resolution UI, and any change to operation-ID format.
+Implemented: the three approved strategies (keep local, keep remote, keep both) for both conflict sources (`publishBlocked` from a push rejection, `remoteKnownDiverged` from a pull divergence), per §8.3. The web Sync panel exposes conflict review and resolution controls; source-specific refusals remain enforced by the repository. Operation-ID format is unchanged.
 
 ### 17.1 Layering
 
@@ -390,10 +390,47 @@ Implemented: the three approved strategies (keep local, keep remote, keep both) 
 
 ### 17.3 Staleness, idempotency, and safety
 
-Every resolution re-validates, inside the transaction: the record's lineage still matches the conflict's source (`publishBlocked` for push, `remoteKnownDiverged` for pull); for a pull conflict, the lineage row's own `remoteVersion` has not advanced past this specific conflict's (a later divergent pull would otherwise mean a newer, unresolved conflict already supersedes this one); the local side's version and ciphertext still match exactly what the conflict recorded; and no other outbox row exists for the record. Any mismatch refuses with no writes at all.
+Every resolution re-validates, inside the transaction: the record's lineage still matches the conflict's source (`publishBlocked` or `native` for push, see section 18; `remoteKnownDiverged` for pull); for a pull conflict, the lineage row's own `remoteVersion` has not advanced past this specific conflict's (a later divergent pull would otherwise mean a newer, unresolved conflict already supersedes this one); the local side's version and ciphertext still match exactly what the conflict recorded; and no other outbox row exists for the record. Any mismatch refuses with no writes at all.
 
 Resolving an already-resolved or nonexistent conflict is a safe, idempotent no-op (`conflict-missing`). No separate "resolution in progress" state is persisted — the operation is naturally idempotent because the conflict record's own presence or absence, and the lineage row's own state, are the single source of truth, re-read fresh on every call.
 
 ### 17.4 Test coverage
 
-`conflictResolutionPlan.test.ts` (20 tests, pure), `conflictResolution.test.ts` (16 tests, repository-level, both conflict sources), and `conflictResolutionSession.test.ts` (6 tests, through a real `VaultSession`) cover: all three strategies for both sources; atomic refusal with nothing written (stale local content, a superseded remote, an unexpected sibling outbox row); keep-both's full decrypt/re-encrypt round trip verified against the original plaintext, and that the stored duplicate's ciphertext bytes contain no recognizable plaintext fragment; the lock requirement for every strategy, including keep-both specifically; repeated resolution and a nonexistent conflict ID; durability across a simulated reload; the newly-enqueued keep-local operation integrating correctly with the existing send/acknowledge path; and preservation of unrelated records and pending operations.
+`conflictResolutionPlan.test.ts`, `conflictResolution.test.ts`, and `conflictResolutionSession.test.ts` cover: all three strategies for both sources; atomic refusal with nothing written (stale local content, a superseded remote, an unexpected sibling outbox row); keep-both's full decrypt/re-encrypt round trip verified against the original plaintext, and that the stored duplicate's ciphertext bytes contain no recognizable plaintext fragment; the lock requirement for every strategy, including keep-both specifically; repeated resolution and a nonexistent conflict ID; durability across a simulated reload; the newly-enqueued keep-local operation integrating correctly with the existing send/acknowledge path; and preservation of unrelated records and pending operations.
+
+## 18. Revision 5: conflict-resolution boundaries after Milestone 6.5
+
+### 18.1 What changed and why
+
+Section 17 scoped push-conflict resolution to publication-origin conflicts (`publishBlocked`). Milestone 6.5 found that an ordinary edit rejected by the server (409, another device changed the record) leaves the record in lineage `native`, because `applyPublicationOutcome` returns early for any outbox row whose origin is not `publication`. Every such conflict was refused with `lineage-mismatch` and could not be resolved. The eligibility check is now source-specific (`isExpectedLineageState` in `conflictResolutionPlan.ts`):
+
+| Conflict source | Accepted lineage states | Reason |
+|---|---|---|
+| push | `publishBlocked`, `native` | publication-origin rejection moves a record to `publishBlocked`; an ordinary rejection leaves it `native` |
+| pull | `remoteKnownDiverged` | a pull conflict on an unverified or candidate record moved it there |
+
+All other states are refused for both sources. Publication-origin protections are unchanged: any publication-origin outbox row passes through `applyPublicationOutcome`, which requires lineage `publishing` for the same epoch, so a publication-origin rejection can never leave a record `native`. The security review of this change found no path that bypasses epoch, `publishedVersion` or `publishBlocked` handling.
+
+### 18.2 State transitions (identical for both push origins)
+
+- Keep local: remove the rejected baseline, re-version the live record to `remoteVersion + 1` (or enqueue a delete based on `remoteVersion`), enqueue it as an ordinary pending operation, lineage `native`. The server adjudicates and can reject again.
+- Keep remote: remove the baseline, mirror the remote content or tombstone under the original ID, lineage `remoteKnown`, epoch and version fields cleared.
+- Keep both: keep-remote on the original ID plus a client-side decrypted and re-encrypted duplicate under a new record ID with a fresh nonce, written as a new `native` record with a version-1 outbox entry. The repository now refuses, inside the transaction, a duplicate whose ID equals the original, already exists as a record or tombstone, or belongs to another vault.
+
+### 18.3 Additional safeguards added in 6.5
+
+- Newer evidence on a sibling conflict: keep-remote and keep-both are refused with `stale-remote` when another unresolved conflict for the same record carries a higher remote version, because mirroring would install older-than-known remote data. Keep-local is unaffected, since the server re-adjudicates it.
+- Orphaned pull conflicts: when a push conflict is resolved, pull conflicts on the same record whose remote version is not newer than the resolved one are removed in the same transaction, because their lineage can never be `remoteKnownDiverged`. Newer ones are retained, never discarded.
+
+### 18.4 Known boundary: a pull conflict on a native-family record
+
+A pull conflict on a record whose lineage is `native`, `published`, `remoteKnown` or `publishBlocked` is deliberately not directly resolvable. It is created only because a pending outbox row exists for the record; retrying that row lets the server's verdict create the source-validated push conflict, which is resolvable and, per 18.3, supersedes an older pull conflict. Resolution is refused with `has-later-operation` (or `lineage-mismatch`) in the meantime, with no write and no block on editing. The unresolved pull conflict blocks publication eligibility for that record while it remains open. In the current Sync panel it remains visible but has no resolution controls. The panel explains that a related push conflict or pending local operation must be handled first. When no specific dependency is available, it explains that the sync history does not match and keeps the actions unavailable. The repository continues to enforce the same refusal in its transaction. Eligibility was not widened because the pull conflict alone carries no proof that the remote version is safe to install.
+
+### 18.5 Defects found by live concurrent testing (Milestone 6.5 closure)
+
+Two defects surfaced only when two real devices raced against the live API, and were fixed with regression tests:
+
+- A pull change at or below every pending operation's base version is now skipped as stale history (`decidePullChange` in `packages/shared`). Previously a device that created a record, synced, then edited offline pulled its own earlier create (pushing does not advance the pull cursor) and raised a false `pending-local-operation` conflict. A pending create has no base, so any remote change to its record is still a conflict.
+- Keep-local when both sides are deletions now adopts the remote tombstone (no outbox row) instead of re-proposing a delete the server rejects again, which looped forever. No content exists on either side, so nothing can be lost. Keep-local of an edit over a remote tombstone is unchanged: the server correctly rejects it again, producing a fresh conflict with the local edit preserved, resolvable with keep-remote.
+
+Live coverage is in `apps/web/src/sync/__tests__/e2e/liveApi.e2e.test.ts`. Server rate limits (login 10 per minute per IP, sync push 60 per minute and pull 120 per minute per user) mean the suite must be run in groups with the local API restarted between them, which resets the in-memory limiter.

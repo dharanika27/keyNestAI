@@ -125,6 +125,15 @@ export function decidePullChange(input: PullDecisionInput): PullDecision {
   }
 
   if (pending.length > 0) {
+    // A remote change at or below every pending operation's base version is history the
+    // pending edit was already built on (typically this device's own earlier, acknowledged
+    // write, delivered because pushing does not advance the pull cursor). Applying it would
+    // regress the local edit and flagging it would raise a false conflict, so it is stale.
+    // A pending create has no base: any remote change to that record is a real conflict.
+    const bases = pending.map((operation) => deriveBaseVersion(operation.kind, operation.recordVersion));
+    if (bases.every((base): base is number => base !== null) && change.version <= Math.min(...bases)) {
+      return { action: "skip", reason: "stale-remote" };
+    }
     return { action: "conflict", reason: "pending-local-operation" };
   }
 

@@ -44,6 +44,10 @@ export interface ConflictResolutionContext {
    * or failed baseline (push conflicts only — pull conflicts never have an outbox row at all
    * for an unverified/candidate/diverged record). */
   hasOtherOutboxRows: boolean
+  /** Highest remote version recorded by any OTHER unresolved conflict for the same record,
+   * or null if there is none. Evidence newer than this conflict's own remote side means that
+   * mirroring this conflict's remote content would install stale remote data. */
+  otherConflictMaxRemoteVersion?: number | null
 }
 
 export type ConflictResolutionPlan =
@@ -71,15 +75,34 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true
 }
 
-function expectedLineageState(source: 'push' | 'pull'): RecordLineageState {
-  return source === 'push' ? 'publishBlocked' : 'remoteKnownDiverged'
+/**
+ * Whether `state` is a valid starting point for resolving a conflict from `source`.
+ *
+ * A pull conflict always means the record's lineage was moved to `remoteKnownDiverged` by
+ * the same divergence that created the conflict (`applyPullChange`) — there is exactly one
+ * valid starting state, unchanged from the original Phase 4 design.
+ *
+ * A push conflict's record started either as a publication-origin candidate — whose
+ * rejection moves it to `publishBlocked` (`applyPublicationOutcome`) — or as an ordinary,
+ * already-synced record, whose rejection leaves it `native` (`applyPublicationOutcome`
+ * no-ops for anything that isn't publication-origin, by design: native records were never
+ * "published" in the first place, so there is no publication state to move them out of).
+ * Both are valid starting points for resolving a push-sourced conflict. Nothing else is —
+ * in particular, a `native` record with a *pull*-sourced conflict (possible: an unrelated
+ * remote change can arrive while a push conflict is still pending on the same record,
+ * creating a second, pull-sourced conflict alongside it) is deliberately not accepted here;
+ * that is a narrower, separate, already-pre-existing gap, not something this check expands.
+ */
+function isExpectedLineageState(source: 'push' | 'pull', state: RecordLineageState | null): boolean {
+  if (source === 'pull') return state === 'remoteKnownDiverged'
+  return state === 'publishBlocked' || state === 'native'
 }
 
 export function planConflictResolution(
   strategy: ConflictResolutionStrategy,
   context: ConflictResolutionContext,
 ): ConflictResolutionDecision {
-  if (context.lineageState !== expectedLineageState(context.conflictSource)) {
+  if (!isExpectedLineageState(context.conflictSource, context.lineageState)) {
     return { ok: false, reason: 'lineage-mismatch' }
   }
   // A pull conflict's remote side can be superseded by later evidence (the lineage row's own
@@ -107,6 +130,12 @@ export function planConflictResolution(
   if (strategy === 'keep-both' && context.liveRecord === null) return { ok: false, reason: 'nothing-to-duplicate' }
 
   if (strategy === 'keep-remote' || strategy === 'keep-both') {
+    // Mirroring installs this conflict's remote snapshot as the record's content. If another
+    // unresolved conflict already carries newer remote evidence, that would silently install
+    // older-than-known remote data. keep-local is unaffected: it proposes remoteVersion + 1,
+    // which the server rejects again if the remote has moved on.
+    const newer = context.otherConflictMaxRemoteVersion ?? null
+    if (newer !== null && newer > context.conflictRemoteVersion) return { ok: false, reason: 'stale-remote' }
     const mirrorPlan: ConflictResolutionPlan = {
       action: 'apply-remote-mirror',
       remoteVersion: context.conflictRemoteVersion,
@@ -114,6 +143,21 @@ export function planConflictResolution(
       remoteCiphertext: context.conflictRemoteCiphertext,
     }
     return strategy === 'keep-remote' ? { ok: true, mirrorPlan } : { ok: true, mirrorPlan, needsDuplicate: true }
+  }
+
+  // Both sides are deletions: there is nothing to re-propose. A delete based on a tombstone
+  // is rejected by the server again, which would loop forever, so adopt the remote tombstone.
+  // No content exists on either side, so nothing can be lost.
+  if (context.liveRecord === null && context.conflictRemoteDeletedAtMs !== null) {
+    return {
+      ok: true,
+      mirrorPlan: {
+        action: 'apply-remote-mirror',
+        remoteVersion: context.conflictRemoteVersion,
+        remoteDeletedAtMs: context.conflictRemoteDeletedAtMs,
+        remoteCiphertext: null,
+      },
+    }
   }
 
   const localPlan: ConflictResolutionPlan = context.liveRecord !== null

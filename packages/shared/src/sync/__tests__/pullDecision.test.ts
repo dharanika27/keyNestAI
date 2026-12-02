@@ -256,6 +256,21 @@ describe("decidePullChange — conflicts", () => {
     });
   });
 
+  it("REGRESSION: skips a remote change at or below the pending edit's base version (this device's own earlier write echoed back) instead of raising a false conflict", () => {
+    const pending = ownUpsert(2, { state: "pending" }); // base version 1
+    expect(decidePullChange({ change: upsertChange(1, { operation_id: "upsert:other:op:1" }), local: live(2), pending: [pending] })).toEqual({
+      action: "skip",
+      reason: "stale-remote",
+    });
+  });
+
+  it("still conflicts when the remote change is newer than the pending edit's base, and for a pending create, which has no base", () => {
+    expect(decidePullChange({ change: upsertChange(2, { operation_id: "upsert:other:op:2" }), local: live(2), pending: [ownUpsert(2, { state: "pending" })] }))
+      .toMatchObject({ action: "conflict", reason: "pending-local-operation" });
+    expect(decidePullChange({ change: upsertChange(1, { operation_id: "upsert:other:op:1" }), local: live(1), pending: [ownUpsert(1, { state: "pending" })] }))
+      .toMatchObject({ action: "conflict", reason: "pending-local-operation" });
+  });
+
   it("treats a rejected or held local operation as still blocking an unrelated change", () => {
     for (const state of ["rejected", "held", "failed"] as const) {
       const pending = ownUpsert(2, { operationId: "upsert:x:op:2", state, attempted: true });

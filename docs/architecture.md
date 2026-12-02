@@ -16,6 +16,7 @@
 3. **AI service boundary** — `services/ai` is a distinct trust boundary from `services/api`. It receives a strict allowlisted subset of metadata, never secrets. A compromised or malicious AI provider must not be able to obtain passwords, notes, or keys.
 4. **Cloud backup boundary** — Google Drive is an untrusted storage provider from a confidentiality standpoint (encrypted blobs only) but a trusted-for-availability channel the user explicitly authorizes via OAuth.
 5. **Family sharing boundary** — each family member is a separate trust principal. Sharing must not require disclosing a personal master password or create a single shared secret that collapses per-user trust boundaries.
+6. **Per-device identity boundary (Phase 6)** — within one account, each device is its own sub-principal: independently identified, independently authorized (a session on one device is never required to end another device's session), and independently revocable without touching vault encryption. This boundary is for *device* loss/compromise under a single account, distinct from boundary 5's *family member* loss, which Phase 7 instead handles through key rotation. See `docs/threat-model.md §§3.11–3.13`.
 
 ## 3. Data flow (high level)
 

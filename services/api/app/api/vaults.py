@@ -1083,13 +1083,16 @@ async def create_vault(
         wrapped_vault_key=validate_base64(payload.wrapped_vault_key_b64, 73, 73),
         created_at_ms=payload.created_at_ms,
     ).on_conflict_do_nothing(index_elements=["vault_id"]).returning(Vault.vault_id)
+    # Read before any rollback: rollback expires ORM instances, and a lazy attribute reload
+    # on an async session raises MissingGreenlet (a 500 instead of the documented 409/404).
+    requesting_user_id = user.id
     result = await db.execute(stmt)
     inserted_vault_id = result.scalar_one_or_none()
     if inserted_vault_id is None:
         existing_result = await db.execute(select(Vault.owner_user_id).where(Vault.vault_id == payload.id))
         owner_id = existing_result.scalar_one_or_none()
         await db.rollback()
-        if owner_id == user.id:
+        if owner_id == requesting_user_id:
             raise HTTPException(status_code=409, detail="Vault conflict")
         raise HTTPException(status_code=404, detail="Resource not found")
     await db.commit()

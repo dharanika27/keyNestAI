@@ -49,10 +49,15 @@ describe('bytesEqual', () => {
 })
 
 describe('planConflictResolution — lineage must match the conflict source', () => {
-  it('refuses a push conflict whose record is no longer publishBlocked', () => {
-    for (const state of ['native', 'candidate', 'remoteKnown', 'published', 'publishing', 'remoteKnownDiverged', null] as const) {
+  it('refuses a push conflict whose record is in neither valid starting state (publishBlocked or native)', () => {
+    for (const state of ['candidate', 'remoteKnown', 'published', 'publishing', 'remoteKnownDiverged', null] as const) {
       expect(planConflictResolution('keep-local', pushContext({ lineageState: state }))).toEqual({ ok: false, reason: 'lineage-mismatch' })
     }
+  })
+
+  it('accepts a push conflict whose record is native — an ordinary, already-synced record a rejection never moves out of native', () => {
+    const decision = planConflictResolution('keep-local', pushContext({ lineageState: 'native' }))
+    expect(decision.ok).toBe(true)
   })
 
   it('refuses a pull conflict whose record is no longer remoteKnownDiverged', () => {
@@ -118,6 +123,17 @@ describe('planConflictResolution — unsafe outbox state and remote availability
   })
 })
 
+describe('planConflictResolution — newer remote evidence on another conflict', () => {
+  it('refuses mirroring strategies but not keep-local, and ignores older or equal evidence', () => {
+    const newer = pushContext({ otherConflictMaxRemoteVersion: 4 })
+    expect(planConflictResolution('keep-remote', newer)).toEqual({ ok: false, reason: 'stale-remote' })
+    expect(planConflictResolution('keep-both', newer)).toEqual({ ok: false, reason: 'stale-remote' })
+    expect(planConflictResolution('keep-local', newer).ok).toBe(true)
+    expect(planConflictResolution('keep-remote', pushContext({ otherConflictMaxRemoteVersion: 3 })).ok).toBe(true)
+    expect(planConflictResolution('keep-remote', pushContext({ otherConflictMaxRemoteVersion: null })).ok).toBe(true)
+  })
+})
+
 describe('planConflictResolution — keep-both needs local content to duplicate', () => {
   it('refuses when the local side is only a tombstone', () => {
     const context = pullContext({ liveRecord: null, tombstoneVersion: 2, conflictLocalVersion: 2 })
@@ -161,11 +177,19 @@ describe('planConflictResolution — successful plans', () => {
     })
   })
 
-  it('keep-local enqueues a delete based on the remote version when local is a tombstone', () => {
+  it('keep-local enqueues a delete based on the remote version when local is a tombstone and the remote is live', () => {
     const context = pullContext({ liveRecord: null, tombstoneVersion: 2, conflictLocalVersion: 2 })
     expect(planConflictResolution('keep-local', context)).toEqual({
       ok: true,
       localPlan: { action: 'enqueue-local-delete', baseVersion: 5 },
+    })
+  })
+
+  it('REGRESSION: keep-local when BOTH sides are deletions adopts the remote tombstone instead of re-proposing a delete the server would reject forever', () => {
+    const context = pushContext({ liveRecord: null, tombstoneVersion: 1, conflictLocalVersion: 1, conflictRemoteCiphertext: null, conflictRemoteDeletedAtMs: 5000 })
+    expect(planConflictResolution('keep-local', context)).toEqual({
+      ok: true,
+      mirrorPlan: { action: 'apply-remote-mirror', remoteVersion: 3, remoteDeletedAtMs: 5000, remoteCiphertext: null },
     })
   })
 })

@@ -56,6 +56,8 @@ describe('Inactivity lock — UI wiring', () => {
         </AuthProvider>,
       )
 
+      await screen.findByRole('heading', { name: /set up this device/i })
+      await user.click(screen.getByRole('button', { name: /create a new vault instead/i }))
       await screen.findByRole('heading', { name: /welcome to keynest ai/i })
       await user.type(screen.getByLabelText(/^master password$/i), SYNTHETIC_MASTER_PASSWORD)
       await user.type(screen.getByLabelText(/confirm master password/i), SYNTHETIC_MASTER_PASSWORD)
@@ -91,6 +93,8 @@ describe('Inactivity lock — UI wiring', () => {
         </AuthProvider>,
       )
 
+      await screen.findByRole('heading', { name: /set up this device/i })
+      await user.click(screen.getByRole('button', { name: /create a new vault instead/i }))
       await screen.findByRole('heading', { name: /welcome to keynest ai/i })
       await user.type(screen.getByLabelText(/^master password$/i), SYNTHETIC_MASTER_PASSWORD)
       await user.type(screen.getByLabelText(/confirm master password/i), SYNTHETIC_MASTER_PASSWORD)

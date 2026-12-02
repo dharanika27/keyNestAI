@@ -27,7 +27,7 @@ export function UnlockScreen({ onUnlock, onForget }: UnlockScreenProps) {
 
   function handleForget() {
     const confirmed = window.confirm(
-      "This removes this vault from this device's list. The encrypted data itself is not deleted. Continue?",
+      "This takes you to set up this device with a different vault. The current vault's encrypted data is not deleted, but it will not be listed on this device afterwards, and you will need its master password to ever use it again. Continue?",
     )
     if (confirmed) onForget()
   }

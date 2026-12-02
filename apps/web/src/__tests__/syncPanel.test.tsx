@@ -27,6 +27,8 @@ function renderApp() {
 
 async function createVaultAndOpenDashboard(user: ReturnType<typeof userEvent.setup>) {
   renderApp()
+  await screen.findByRole('heading', { name: /set up this device/i })
+  await user.click(screen.getByRole('button', { name: /create a new vault instead/i }))
   await screen.findByRole('heading', { name: /welcome to keynest ai/i })
   await user.type(screen.getByLabelText(/^master password$/i), SYNTHETIC_MASTER_PASSWORD)
   await user.type(screen.getByLabelText(/confirm master password/i), SYNTHETIC_MASTER_PASSWORD)
@@ -86,6 +88,27 @@ async function seedPullConflict(vaultId: string, recordId: string, remoteVersion
   }, Date.now())
 }
 
+
+async function seedBlockedNativePullConflict(vaultId: string, recordId: string) {
+  const record = await repository.getRecord(vaultId, recordId)
+  if (!record) throw new Error('expected the local record to exist')
+  const db = await openRaw(DB_NAME)
+  await putRows(db, 'conflictRecords', [{
+    conflictId: 'pull:native:' + recordId,
+    vaultId,
+    recordId,
+    localVersion: record.version,
+    remoteVersion: record.version + 1,
+    detectedAt: Date.now(),
+    status: 'unresolved',
+    source: 'pull',
+    reason: 'pending-local-operation',
+    localCiphertext: record.ciphertext,
+    remoteCiphertext: new Uint8Array(41).fill(7),
+    remoteDeletedAtMs: null,
+  }])
+  db.close()
+}
 beforeEach(() => {
   window.localStorage.clear()
 })
@@ -190,6 +213,34 @@ describe('SyncPanel — conflict review and resolution work fully offline', () =
   )
 })
 
+describe('SyncPanel — native pull conflict boundary', () => {
+  it(
+    'explains that a native local operation must sync first and hides unsafe resolution actions',
+    async () => {
+      const user = userEvent.setup()
+      const vaultId = await createVaultAndOpenDashboard(user)
+      await user.click(screen.getByRole('button', { name: /add login/i }))
+      const addDialog = await screen.findByRole('dialog', { name: /add login/i })
+      await user.type(within(addDialog).getByLabelText(/^title/i), 'Local Native Item')
+      await user.type(within(addDialog).getByLabelText(/^password/i), 'synthetic-native-secret')
+      await user.click(within(addDialog).getByRole('button', { name: /^save$/i }))
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: /add login/i })).not.toBeInTheDocument())
+      const recordId = (await repository.listRecords(vaultId))[0]?.id
+      if (!recordId) throw new Error('expected the record to exist')
+      await seedBlockedNativePullConflict(vaultId, recordId)
+
+      await user.click(screen.getByRole('button', { name: /sync & publication/i }))
+      const dialog = await screen.findByRole('dialog', { name: /sync & publication/i })
+      expect(await within(dialog).findByText('Local Native Item')).toBeInTheDocument()
+      expect(within(dialog).getByText(/another local change waiting to sync/i)).toBeInTheDocument()
+      expect(within(dialog).queryByRole('button', { name: /^keep local$/i })).not.toBeInTheDocument()
+      expect(within(dialog).queryByRole('button', { name: /^keep remote$/i })).not.toBeInTheDocument()
+      expect(within(dialog).queryByRole('button', { name: /^keep both$/i })).not.toBeInTheDocument()
+    },
+    WORKFLOW_TIMEOUT_MS,
+  )
+})
+
 describe('SyncPanel — sign-in through the inline form', () => {
   it(
     'signs in with a mocked server response and reveals the registration section',
@@ -199,13 +250,27 @@ describe('SyncPanel — sign-in through the inline form', () => {
       await user.click(screen.getByRole('button', { name: /sync & publication/i }))
       const dialog = await screen.findByRole('dialog', { name: /sync & publication/i })
 
-      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      let currentDeviceId = ''
+      const otherDeviceId = '99999999-9999-4999-8999-999999999999'
+      const revokedIds = new Set<string>()
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const path = String(input)
         if (path.endsWith('/auth/login')) {
+          currentDeviceId = (JSON.parse(String(init?.body)) as { device_id: string }).device_id
           return new Response(JSON.stringify({ access_token: 'synthetic-token', token_type: 'bearer', expires_in: 900 }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         if (path.endsWith('/auth/me')) {
           return new Response(JSON.stringify({ id: 'user-1', email: 'synthetic@example.test' }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (path.endsWith('/api/v1/auth/devices')) {
+          return new Response(JSON.stringify([
+            { device_id: currentDeviceId, label: null, created_at: '2026-01-01T00:00:00Z', last_seen_at: '2026-01-02T00:00:00Z', revoked_at: revokedIds.has(currentDeviceId) ? '2026-01-03T00:00:00Z' : null },
+            { device_id: otherDeviceId, label: 'Laptop', created_at: '2026-01-01T00:00:00Z', last_seen_at: '2026-01-02T00:00:00Z', revoked_at: revokedIds.has(otherDeviceId) ? '2026-01-03T00:00:00Z' : null },
+          ]), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (path.endsWith('/revoke') && path.includes('/auth/devices/')) {
+          revokedIds.add(path.split('/').at(-2) ?? '')
+          return new Response(null, { status: 204 })
         }
         if (path.includes('/api/v1/vaults/')) {
           return new Response(JSON.stringify({ detail: 'Resource not found' }), { status: 404, headers: { 'content-type': 'application/json' } })
@@ -225,11 +290,30 @@ describe('SyncPanel — sign-in through the inline form', () => {
         expect(await within(dialog).findByRole('button', { name: /register this vault for sync/i })).toBeInTheDocument()
         expect(within(dialog).getByText(/signed in as synthetic@example\.test/i)).toBeInTheDocument()
 
-        await user.click(within(dialog).getByRole('button', { name: /^sign out$/i }))
+        expect(await within(dialog).findByText(/devices with account access/i)).toBeInTheDocument()
+        expect(await within(dialog).findByRole('button', { name: /^revoke laptop$/i })).toBeInTheDocument()
+        await user.click(within(dialog).getByRole('button', { name: /^revoke laptop$/i }))
+        const revokeConfirmation = await screen.findByRole('dialog', { name: /revoke this device/i })
+        expect(within(revokeConfirmation).getByText(/up to 15 minutes/i)).toBeInTheDocument()
+        await user.click(within(revokeConfirmation).getByRole('button', { name: /^revoke device$/i }))
+        expect(await within(dialog).findByText(/device access was revoked/i)).toBeInTheDocument()
+        expect(within(dialog).getByText(/^Revoked · Last seen/i)).toBeInTheDocument()
 
-        // Signing out must bring back the inline sign-in form — the UI's only real evidence
-        // that the previous account's session and this panel's own view of it are gone.
+        const revokeCurrent = within(dialog).getByRole('button', { name: /^revoke this device$/i })
+        await user.click(revokeCurrent)
+        const currentConfirmation = await screen.findByRole('dialog', { name: /revoke this device/i })
+        await user.click(within(currentConfirmation).getByRole('button', { name: /^revoke device$/i }))
         expect(await within(dialog).findByLabelText(/^email$/i)).toBeInTheDocument()
+        expect(within(dialog).getByText(/this device was revoked and signed out/i)).toBeInTheDocument()
+
+        // Milestone 6.4: the plain sync action exists and is correctly labeled, distinct
+        // from verification's own button. It cannot be exercised end to end here — jsdom
+        // has no navigator.locks, so the coordinator is unavailable and every
+        // network-dependent action (including this one) is disabled, exactly like
+        // verification/publication/cancellation already are in this same environment.
+        expect(within(dialog).getByText(/sync with other devices/i)).toBeInTheDocument()
+        expect(within(dialog).getByRole('button', { name: /^sync now$/i })).toBeDisabled()
+
         expect(within(dialog).queryByText(/vault registration/i)).not.toBeInTheDocument()
       } finally {
         fetchSpy.mockRestore()

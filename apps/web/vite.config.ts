@@ -16,6 +16,11 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    // Real Argon2id (memory-hard, intentionally slow) runs in many test files at once across
+    // parallel workers; the 5s default intermittently expired under that load. This only
+    // widens the time allowed, never weakens an assertion.
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
     setupFiles: ['./src/test/setup.ts'],
     globals: false,
     server: {

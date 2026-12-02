@@ -20,6 +20,7 @@ function AuthProbe() {
       <span>{auth.remotePaused ? 'remote-paused' : 'remote-ready'}</span>
       <button type="button" onClick={() => { void auth.login('synthetic@example.test', 'synthetic-account-password').catch(() => undefined) }}>Login</button>
       <button type="button" onClick={() => { void auth.logout().catch(() => undefined) }}>Logout</button>
+      <button type="button" onClick={() => { void auth.refresh().catch(() => undefined) }}>Refresh</button>
       {auth.error && <div role="alert">{auth.error}</div>}
     </div>
   )
@@ -60,6 +61,45 @@ describe('AuthProvider', () => {
     await user.click(screen.getByRole('button', { name: 'Logout' }))
 
     expect(await screen.findByText('anonymous')).toBeInTheDocument()
+    expect(screen.getByText('remote-paused')).toBeInTheDocument()
+  })
+
+  it('moves a revoked or expired session back to sign-in when refresh is rejected', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const path = String(input)
+      if (path.endsWith('/login')) return jsonResponse(200, { access_token: 'memory-token', token_type: 'bearer', expires_in: 900 })
+      if (path.endsWith('/me')) return jsonResponse(200, { id: 'user-1', email: 'synthetic@example.test' })
+      if (path.endsWith('/refresh')) return jsonResponse(401, { detail: 'Invalid refresh token' })
+      throw new Error('Unexpected request')
+    }))
+
+    const user = userEvent.setup()
+    render(<AuthProvider><AuthProbe /></AuthProvider>)
+    await user.click(screen.getByRole('button', { name: 'Login' }))
+    expect(await screen.findByText('authenticated')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText('anonymous')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/session has expired or this device was revoked/i)
+    expect(screen.getByRole('alert')).toHaveTextContent(/local vault data remains/i)
+  })
+
+  it('keeps the signed-in account state after a transient refresh network failure', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const path = String(input)
+      if (path.endsWith('/login')) return jsonResponse(200, { access_token: 'memory-token', token_type: 'bearer', expires_in: 900 })
+      if (path.endsWith('/me')) return jsonResponse(200, { id: 'user-1', email: 'synthetic@example.test' })
+      if (path.endsWith('/refresh')) throw new TypeError('Offline')
+      throw new Error('Unexpected request')
+    }))
+
+    const user = userEvent.setup()
+    render(<AuthProvider><AuthProbe /></AuthProvider>)
+    await user.click(screen.getByRole('button', { name: 'Login' }))
+    expect(await screen.findByText('authenticated')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText('authenticated')).toBeInTheDocument()
     expect(screen.getByText('remote-paused')).toBeInTheDocument()
   })
 

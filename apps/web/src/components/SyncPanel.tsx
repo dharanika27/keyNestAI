@@ -1,15 +1,18 @@
-import { useCallback, useEffect, useId, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import type { VaultSession } from '@keynest/shared'
 import type { ConflictResolutionStrategy } from '../storage/conflictResolutionPlan'
 import { resolveConflict } from '../storage/conflictResolution'
 import { repository } from '../vault/VaultContext'
 import { useAuth } from '../auth/authTypes'
+import { InlineAuthForm } from '../auth/InlineAuthForm'
 import { authClient } from '../api/authClient'
 import { checkVaultRegistered, registerVault, type VaultRegistrationResult } from '../api/vaultsClient'
+import { listDevices, revokeDevice, type DeviceRecord } from '../api/devicesClient'
 import { useSync } from '../sync/SyncContext'
 import { useSyncPanelData, type DisplayConflict } from '../sync/useSyncPanelData'
 import { useOnlineStatus } from '../lib/useOnlineStatus'
+import { getOrCreateDeviceId } from '../lib/deviceId'
 import { toUserMessage } from '../lib/errorMessages'
 import { ConfirmDialog } from './ConfirmDialog'
 
@@ -33,7 +36,7 @@ type PendingResolution = { conflict: DisplayConflict; strategy: ConflictResoluti
  */
 const SYNC_REASON_TEXT: Record<string, string> = {
   'vault-unavailable': 'this vault is not registered with the server yet — register it above, then try again',
-  'session-required': 'your session expired — sign in again, then try again',
+  'session-required': 'your session expired, or this device was signed out or revoked from your account — sign in again, then try again. If sign-in says this device has been revoked, it can no longer sync; data already on it is not erased',
   network: 'the server could not be reached — check your connection and try again',
   'rate-limited': 'too many attempts in a short time — wait a moment and try again',
   'server-error': 'the server had a problem — try again shortly',
@@ -59,6 +62,15 @@ const SYNC_REASON_TEXT: Record<string, string> = {
   'remote-unavailable': 'the server’s version of this item is not available',
   'nothing-to-duplicate': 'there is no local copy left to keep as a separate item',
 }
+
+/**
+ * Caps how many pull pages one "Sync now" click drives through in its own internal loop,
+ * purely as a runaway-loop guard — not a real-world limit. At the coordinator's default 100
+ * records/page, this is up to 500,000 changes in a single click; reaching it only means
+ * "there is unusually more history than expected," not an error, and the action reports
+ * progress so far and lets the user simply click again to continue.
+ */
+const MAX_SYNC_ITERATIONS_PER_CLICK = 50
 
 function describeSyncReason(reason: string): string {
   if (reason.startsWith('probe-')) return 'a freshness check with the server failed'
@@ -98,9 +110,37 @@ export function SyncPanel({ session, open, onClose }: SyncPanelProps) {
   const [confirmingPublish, setConfirmingPublish] = useState(false)
   const [confirmingCancel, setConfirmingCancel] = useState<number | null>(null)
   const [pendingResolution, setPendingResolution] = useState<PendingResolution | null>(null)
+  const [syncProgress, setSyncProgress] = useState<{ pulled: number } | null>(null)
+  const [devices, setDevices] = useState<DeviceRecord[] | null>(null)
+  const [devicesLoading, setDevicesLoading] = useState(false)
+  const [devicesError, setDevicesError] = useState<string | null>(null)
+  const [deviceToRevoke, setDeviceToRevoke] = useState<DeviceRecord | null>(null)
 
   const titleId = useId()
   const canUseNetwork = auth.status === 'authenticated' && online && coordinator !== null
+  const currentDeviceId = auth.status === 'authenticated' ? getOrCreateDeviceId() : null
+
+  const refreshDevices = useCallback(async () => {
+    if (auth.status !== 'authenticated') {
+      setDevices(null)
+      setDevicesError(null)
+      return
+    }
+    setDevicesLoading(true)
+    setDevicesError(null)
+    try {
+      setDevices(await listDevices(authClient))
+    } catch {
+      setDevicesError('Could not load your devices. Check your connection and try again.')
+    } finally {
+      setDevicesLoading(false)
+    }
+  }, [auth.status])
+
+  useEffect(() => {
+    if (open && auth.status === 'authenticated') void refreshDevices()
+    if (auth.status !== 'authenticated') setDevices(null)
+  }, [open, auth.status, refreshDevices])
 
   const checkRegistration = useCallback(async () => {
     if (auth.status !== 'authenticated') {
@@ -134,6 +174,7 @@ export function SyncPanel({ session, open, onClose }: SyncPanelProps) {
     if (open) {
       setActionError(null)
       setActionNotice(null)
+      setSyncProgress(null)
     }
   }, [open])
 
@@ -171,6 +212,42 @@ export function SyncPanel({ session, open, onClose }: SyncPanelProps) {
         throw new SafeActionError('This vault ID is already associated with a different account. Sync cannot be enabled for it.')
       }
       throw new SafeActionError(result.message)
+    })
+  }
+
+  /**
+   * Runs an ordinary sync cycle (pull remote changes, then send any pending local ones) —
+   * distinct from verification, which exists only to reconcile this device's own
+   * pre-existing local-only records against the server before they can be published. A
+   * device with nothing local yet (just joined an existing vault) has nothing to verify,
+   * only remote history to pull, which is exactly what this drives: it keeps calling the
+   * coordinator's pull/push cycle until the server reports end-of-stream, since a single
+   * call only pulls up to its own internal page budget and reports `pull-incomplete`
+   * rather than looping on its own. Safe to interrupt (closing the panel, or the page
+   * reloading) at any point — the next "Sync now" picks up from whatever cursor the last
+   * successfully-applied page persisted, per SyncCoordinator's own pull loop.
+   */
+  function handleRunSync() {
+    if (!coordinator) return
+    void runAction('sync', async () => {
+      let totalPulled = 0
+      setSyncProgress({ pulled: 0 })
+      for (let iteration = 0; iteration < MAX_SYNC_ITERATIONS_PER_CLICK; iteration++) {
+        const result = await coordinator.syncVault(session.vaultId)
+        if ('pulled' in result) {
+          totalPulled += result.pulled
+          setSyncProgress({ pulled: totalPulled })
+        }
+        if (result.status === 'completed') {
+          return totalPulled > 0 ? `Sync finished: ${totalPulled} record(s) pulled.` : 'Sync finished: already up to date.'
+        }
+        if (result.status === 'stopped' && result.reason === 'pull-incomplete') continue
+        if (result.status === 'skipped' && result.reason === 'locked-elsewhere') return 'Another tab is currently syncing this vault. Try again shortly.'
+        if (result.status === 'skipped') return 'A previous attempt is still backing off. Try again shortly.'
+        if (result.status === 'stopped') return `Sync stopped: ${describeSyncReason(result.reason)}.`
+        return 'Sync did not complete. Try again.'
+      }
+      return `Sync is still in progress (${totalPulled} record(s) so far) — run it again to continue.`
     })
   }
 
@@ -252,6 +329,23 @@ export function SyncPanel({ session, open, onClose }: SyncPanelProps) {
     })
   }
 
+  function handleConfirmDeviceRevoke() {
+    const selectedDevice = deviceToRevoke
+    if (!selectedDevice) return
+    setDeviceToRevoke(null)
+    void runAction('revoke-device', async () => {
+      await revokeDevice(authClient, selectedDevice.device_id)
+      setDevices((current) => current?.map((device) => device.device_id === selectedDevice.device_id
+        ? { ...device, revoked_at: new Date().toISOString() }
+        : device) ?? null)
+      if (selectedDevice.device_id === getOrCreateDeviceId()) {
+        await auth.logout()
+        return 'This device was revoked and signed out. Your encrypted local vault data remains on this device.'
+      }
+      return 'Device access was revoked. Its encrypted local data was not erased.'
+    })
+  }
+
   return (
     <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onClose() }}>
       <Dialog.Portal>
@@ -301,7 +395,9 @@ export function SyncPanel({ session, open, onClose }: SyncPanelProps) {
             )}
 
             {auth.status !== 'authenticated' ? (
-              <InlineAuthForm />
+              <InlineAuthForm
+                description="Sync and publication require a KeyNest account, separate from your master password. Your master password and vault key are never sent anywhere."
+              />
             ) : (
               <>
                 <div className="mb-2 flex items-center justify-between gap-2 text-sm text-slate-600 dark:text-slate-300">
@@ -320,6 +416,14 @@ export function SyncPanel({ session, open, onClose }: SyncPanelProps) {
                   busy={busyAction === 'register'}
                   onRegister={handleRegister}
                 />
+                <DeviceManagementSection
+                  devices={devices}
+                  loading={devicesLoading}
+                  error={devicesError}
+                  currentDeviceId={currentDeviceId}
+                  onRefresh={() => void refreshDevices()}
+                  onRequestRevoke={setDeviceToRevoke}
+                />
               </>
             )}
 
@@ -334,6 +438,13 @@ export function SyncPanel({ session, open, onClose }: SyncPanelProps) {
                 {data.lineageProblems.length > 0 && (
                   <DiagnosticsSection problems={data.lineageProblems} />
                 )}
+
+                <SyncNowSection
+                  canRun={canUseNetwork}
+                  busy={busyAction === 'sync'}
+                  progress={syncProgress}
+                  onRun={handleRunSync}
+                />
 
                 <VerificationSection
                   verification={data.verification}
@@ -395,6 +506,15 @@ export function SyncPanel({ session, open, onClose }: SyncPanelProps) {
         onCancel={() => setConfirmingCancel(null)}
       />
       <ConfirmDialog
+        open={deviceToRevoke !== null}
+        title="Revoke this device?"
+        description="Revocation immediately blocks future refreshes and sign-ins from this device. An access token already issued may continue to work until it expires, for up to 15 minutes. Revocation does not erase encrypted data already stored on that device."
+        confirmLabel="Revoke device"
+        destructive
+        onConfirm={handleConfirmDeviceRevoke}
+        onCancel={() => setDeviceToRevoke(null)}
+      />
+      <ConfirmDialog
         open={pendingResolution !== null}
         title={pendingResolution ? resolutionTitle(pendingResolution.strategy) : ''}
         description={pendingResolution ? resolutionDescription(pendingResolution.strategy) : ''}
@@ -417,78 +537,6 @@ function resolutionDescription(strategy: ConflictResolutionStrategy): string {
   if (strategy === 'keep-local') return 'Your local content will be proposed to the server as the new version for this item, replacing what the server currently has.'
   if (strategy === 'keep-remote') return 'The server’s content will replace what is stored locally for this item.'
   return 'The server’s content stays as-is, and your local content is kept as a new, separate item.'
-}
-
-function InlineAuthForm() {
-  const auth = useAuth()
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
-  const [mode, setMode] = useState<'login' | 'register'>('login')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  async function handleSubmit(event: FormEvent) {
-    event.preventDefault()
-    setBusy(true)
-    setError(null)
-    try {
-      if (mode === 'register') {
-        await auth.register(email, password)
-      }
-      await auth.login(email, password)
-    } catch {
-      setError(auth.error ?? 'Sign-in failed. Check your details and try again.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <div className="mb-4 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
-      <p className="text-sm text-slate-600 dark:text-slate-300">
-        Sync and publication require a KeyNest account, separate from your master password. Your master password and vault
-        key are never sent anywhere.
-      </p>
-      <form onSubmit={(event) => void handleSubmit(event)} className="mt-3 flex flex-col gap-2">
-        <label className="text-xs font-medium text-slate-600 dark:text-slate-300" htmlFor="sync-auth-email">Email</label>
-        <input
-          id="sync-auth-email"
-          type="email"
-          required
-          value={email}
-          onChange={(event) => setEmail(event.target.value)}
-          className="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900"
-        />
-        <label className="text-xs font-medium text-slate-600 dark:text-slate-300" htmlFor="sync-auth-password">Account password</label>
-        <input
-          id="sync-auth-password"
-          type="password"
-          required
-          minLength={mode === 'register' ? 12 : undefined}
-          value={password}
-          onChange={(event) => setPassword(event.target.value)}
-          className="rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-900"
-        />
-        {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
-        <div className="mt-1 flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => setMode(mode === 'login' ? 'register' : 'login')}
-            className="text-xs text-slate-500 underline hover:text-slate-700 dark:text-slate-400"
-          >
-            {mode === 'login' ? 'Need an account? Create one' : 'Already have an account? Sign in'}
-          </button>
-          <button
-            type="submit"
-            disabled={busy}
-            className="rounded-md bg-slate-900 px-3 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-60 dark:bg-slate-100 dark:text-slate-900"
-          >
-            {busy ? 'Working…' : mode === 'login' ? 'Sign in' : 'Create account'}
-          </button>
-        </div>
-      </form>
-    </div>
-  )
 }
 
 function RegistrationSection({
@@ -522,6 +570,95 @@ function RegistrationSection({
         </>
       )}
     </div>
+  )
+}
+
+function DeviceManagementSection({
+  devices, loading, error, currentDeviceId, onRefresh, onRequestRevoke,
+}: {
+  devices: readonly DeviceRecord[] | null
+  loading: boolean
+  error: string | null
+  currentDeviceId: string | null
+  onRefresh: () => void
+  onRequestRevoke: (device: DeviceRecord) => void
+}) {
+  return (
+    <section className="mb-4 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+      <h2 className="text-sm font-semibold">Devices with account access</h2>
+      <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+        Revoking stops refresh and future sign-in. An access token already issued may work until it expires, up to 15 minutes. Encrypted data already stored on a device is not erased.
+      </p>
+      {loading && <p className="mt-2 text-sm text-slate-500" aria-live="polite">Loading devices…</p>}
+      {error && (
+        <div className="mt-2">
+          <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>
+          <button type="button" onClick={onRefresh} className="mt-1 text-xs underline">Try again</button>
+        </div>
+      )}
+      {devices && devices.length === 0 && !loading && <p className="mt-2 text-sm text-slate-500">No device sign-ins are listed yet.</p>}
+      {devices && devices.length > 0 && (
+        <ul className="mt-2 flex flex-col gap-2">
+          {devices.map((device) => {
+            const isCurrent = device.device_id === currentDeviceId
+            const name = device.label?.trim() || (isCurrent ? 'This device' : 'Another device')
+            return (
+              <li key={device.device_id} className="flex items-center justify-between gap-3 rounded-md border border-slate-200 px-3 py-2 dark:border-slate-700">
+                <div>
+                  <p className="text-sm font-medium">{name}{isCurrent ? ' (current)' : ''}</p>
+                  <p className="text-xs text-slate-500">
+                    {device.revoked_at ? 'Revoked' : 'Active'} · Last seen {new Date(device.last_seen_at).toLocaleString()}
+                  </p>
+                </div>
+                {!device.revoked_at && (
+                  <button
+                    type="button"
+                    onClick={() => onRequestRevoke(device)}
+                    disabled={loading}
+                    className="rounded-md border border-red-300 px-2 py-1 text-xs text-red-600 hover:bg-red-50 disabled:opacity-60 dark:border-red-700 dark:text-red-400"
+                  >
+                    Revoke {name.toLowerCase()}
+                  </button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function SyncNowSection({
+  canRun, busy, progress, onRun,
+}: {
+  canRun: boolean
+  busy: boolean
+  progress: { pulled: number } | null
+  onRun: () => void
+}) {
+  return (
+    <section className="mb-4 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+      <h2 className="text-sm font-semibold">Sync with other devices</h2>
+      <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+        Pulls changes made on other devices and sends any pending changes from this one. Safe to run any time —
+        this never publishes anything without the separate, explicit confirmation below.
+      </p>
+      {progress && (
+        <p className="mt-1 text-sm text-slate-600 dark:text-slate-300" aria-live="polite">
+          {busy ? `Syncing — ${progress.pulled} record(s) pulled so far…` : `Last run pulled ${progress.pulled} record(s).`}
+        </p>
+      )}
+      <button
+        type="button"
+        onClick={onRun}
+        disabled={!canRun || busy}
+        className="mt-2 rounded-md border border-slate-300 px-3 py-2 text-sm hover:bg-slate-100 disabled:opacity-60 dark:border-slate-600 dark:hover:bg-slate-700"
+      >
+        {busy ? 'Syncing…' : 'Sync now'}
+      </button>
+      {!canRun && <p className="mt-1 text-xs text-slate-500">Sign in and go online to sync.</p>}
+    </section>
   )
 }
 
@@ -660,16 +797,21 @@ function ConflictsSection({
     <section className="mb-4 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
       <h2 className="text-sm font-semibold">Conflicts ({conflicts.length})</h2>
       <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-        These resolve now, locally — no network connection is needed.
+        Conflict actions that are currently safe can be resolved locally without a network connection.
       </p>
       <ul className="mt-2 flex flex-col gap-3">
         {conflicts.map((conflict) => (
           <li key={conflict.conflictId} className="rounded-md border border-slate-200 p-3 dark:border-slate-700">
             <p className="text-sm font-medium">{conflict.title ?? (conflict.hasLocalRecord ? '(item could not be decrypted)' : '(deleted locally)')}</p>
             <p className="text-xs text-slate-500">
-              {conflict.source === 'push' ? 'Publication was rejected by the server' : 'The server has a different version'} ({conflict.reason})
+              {conflict.source === 'push' ? 'A local change was rejected by the server' : 'The server has a different version'} ({conflict.reason})
             </p>
-            <div className="mt-2 flex flex-wrap gap-2">
+            {!conflict.resolvable && (
+              <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+                {conflict.resolutionMessage ?? 'These actions are unavailable until the sync state is refreshed.'}
+              </p>
+            )}
+            {conflict.resolvable && <div className="mt-2 flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() => onRequestResolution(conflict, 'keep-local')}
@@ -695,7 +837,7 @@ function ConflictsSection({
               >
                 Keep both
               </button>
-            </div>
+            </div>}
           </li>
         ))}
       </ul>

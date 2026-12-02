@@ -114,3 +114,36 @@ async def test_vault_discovery_isolated_between_two_users(client: AsyncClient) -
     assert [item["id"] for item in response_b.json()] == [str(vault_b)]
     assert str(vault_b) not in response_a.text
     assert str(vault_a) not in response_b.text
+
+
+def _vault_body(vault_id: uuid.UUID) -> dict[str, object]:
+    return {
+        "id": str(vault_id),
+        "format_version": 1,
+        "kdf_salt_b64": b64(bytes(16)),
+        "kdf_tier": "desktop_moderate",
+        "wrapped_vault_key_b64": b64(bytes(73)),
+        "created_at_ms": 1_700_000_000_000,
+    }
+
+
+@pytest.mark.asyncio
+async def test_registering_an_existing_vault_returns_409_for_owner_and_404_for_others(client: AsyncClient) -> None:
+    # Regression: both branches used to read the expired ORM user after rollback and
+    # fail with a 500 (MissingGreenlet) instead of the documented 409 / 404.
+    token_a, _, _ = await login(client)
+    token_b, _, _ = await login(client)
+    vault_id = uuid.uuid4()
+    await create_vault(client, token_a, vault_id, 1_700_000_000_000)
+
+    again = await client.post(VAULTS_URL, headers=auth(token_a), json=_vault_body(vault_id))
+    assert again.status_code == 409
+    assert again.json() == {"detail": "Vault conflict"}
+
+    foreign = await client.post(VAULTS_URL, headers=auth(token_b), json=_vault_body(vault_id))
+    assert foreign.status_code == 404
+    assert foreign.json() == {"detail": "Resource not found"}
+
+    # The foreign attempt changed nothing: owner still has exactly this vault, B has none.
+    assert [v["id"] for v in (await client.get(VAULTS_URL, headers=auth(token_a))).json()] == [str(vault_id)]
+    assert (await client.get(VAULTS_URL, headers=auth(token_b))).json() == []

@@ -1416,13 +1416,15 @@ export class IndexedDbVaultRepository implements VaultRepository {
    * plaintext or the vault key itself — that boundary belongs entirely to VaultSession.
    *
    * Everything is re-validated inside the one atomic transaction: the conflict must still
-   * exist, the record's lineage must still be in the state this conflict's source implies
-   * (`publishBlocked` for a push rejection, `remoteKnownDiverged` for a pull divergence), the
-   * local side must still match exactly what the conflict recorded (direct byte comparison —
-   * no digest is needed, since both sides are already in storage), a pull conflict's remote
-   * side must not have been superseded by later evidence, and no other outbox row may exist
-   * for the record. Any mismatch refuses with no writes at all
-   * (see conflictResolutionPlan.ts for the full decision table).
+   * exist, the record's lineage must still be in a state this conflict's source implies —
+   * for a push rejection, either `publishBlocked` (a publication-origin candidate the
+   * rejection moved there) or `native` (an ordinary, already-synced record, which a push
+   * rejection never moves out of `native` in the first place); for a pull divergence,
+   * `remoteKnownDiverged` — the local side must still match exactly what the conflict
+   * recorded (direct byte comparison — no digest is needed, since both sides are already in
+   * storage), a pull conflict's remote side must not have been superseded by later evidence,
+   * and no other outbox row may exist for the record. Any mismatch refuses with no writes at
+   * all (see conflictResolutionPlan.ts's `isExpectedLineageState` for the full decision table).
    *
    * - `keep-local`: the rejected or superseded baseline, if any, is removed — it is
    *   terminal, so there is nothing further to reconcile through that specific operation ID.
@@ -1468,6 +1470,8 @@ export class IndexedDbVaultRepository implements VaultRepository {
       const tombstone = await tombstonesStore.get([vaultId, recordId])
       const outboxRows = (await outboxStore.index(OUTBOX_BY_VAULT_INDEX).getAll(vaultId))
         .filter((row) => row.recordId === recordId)
+      const otherConflicts = (await conflictsStore.getAll())
+        .filter((other) => other.vaultId === vaultId && other.recordId === recordId && other.conflictId !== conflictId)
       const rejectedBaseline = outboxRows.find((row) => row.state === 'rejected' || row.state === 'failed')
       const otherOps = conflict.source === 'push'
         ? outboxRows.filter((row) => row !== rejectedBaseline)
@@ -1485,6 +1489,10 @@ export class IndexedDbVaultRepository implements VaultRepository {
         liveRecord: liveRecord === undefined ? null : { version: liveRecord.version, ciphertext: normalizeBytes(liveRecord.ciphertext) },
         tombstoneVersion: tombstone?.recordVersion ?? null,
         hasOtherOutboxRows: otherOps.length > 0,
+        otherConflictMaxRemoteVersion: otherConflicts.reduce<number | null>(
+          (max, other) => other.remoteVersion === null ? max : max === null ? other.remoteVersion : Math.max(max, other.remoteVersion),
+          null,
+        ),
       }
       const decision = planConflictResolution(strategy, context)
       if (!decision.ok) {
@@ -1494,6 +1502,18 @@ export class IndexedDbVaultRepository implements VaultRepository {
       }
       if (strategy === 'keep-both' && duplicatedEnvelope === undefined) {
         throw new Error('resolveConflict: keep-both requires a precomputed duplicatedEnvelope')
+      }
+      if (duplicatedEnvelope !== undefined && decision.needsDuplicate) {
+        // The duplicate must be a brand-new record in this vault: put() would otherwise
+        // silently overwrite an existing record or write into another vault.
+        if (
+          duplicatedEnvelope.vaultId !== vaultId ||
+          duplicatedEnvelope.id === recordId ||
+          (await recordsStore.get([vaultId, duplicatedEnvelope.id])) !== undefined ||
+          (await tombstonesStore.get([vaultId, duplicatedEnvelope.id])) !== undefined
+        ) {
+          throw new Error('resolveConflict: keep-both duplicate must be a new record in the same vault')
+        }
       }
 
       // The baseline is terminal either way: it already told us everything it ever will.
@@ -1565,6 +1585,19 @@ export class IndexedDbVaultRepository implements VaultRepository {
       }
 
       await conflictsStore.delete(conflictId)
+      // A push conflict on a native-family record can leave an orphaned pull conflict behind
+      // (an unrelated remote change arrived while the push conflict was pending). Once this
+      // resolution has dealt with remote evidence at least as new, that pull conflict is
+      // superseded and would otherwise be permanently unresolvable (its lineage is not
+      // remoteKnownDiverged). Only pull conflicts with remote evidence not newer than the
+      // resolved one are removed; newer ones are kept, never discarded.
+      if (conflict.source === 'push' && conflict.remoteVersion !== null) {
+        for (const other of otherConflicts) {
+          if (other.source === 'pull' && other.remoteVersion !== null && other.remoteVersion <= conflict.remoteVersion) {
+            await conflictsStore.delete(other.conflictId)
+          }
+        }
+      }
       return newRecordId === undefined
         ? { status: 'resolved', recordId }
         : { status: 'resolved', recordId, newRecordId }

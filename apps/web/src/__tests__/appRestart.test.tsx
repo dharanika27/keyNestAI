@@ -42,6 +42,8 @@ describe('App restart (close and reopen) — cold start against an existing vaul
       // localStorage pointer are real (not mocked), so this is a genuine
       // persistence round trip, not a re-render of the same in-memory state.
       const first = renderApp()
+      await screen.findByRole('heading', { name: /set up this device/i })
+      await user.click(screen.getByRole('button', { name: /create a new vault instead/i }))
       await screen.findByRole('heading', { name: /welcome to keynest ai/i })
       await user.type(screen.getByLabelText(/^master password$/i), SYNTHETIC_MASTER_PASSWORD)
       await user.type(screen.getByLabelText(/confirm master password/i), SYNTHETIC_MASTER_PASSWORD)

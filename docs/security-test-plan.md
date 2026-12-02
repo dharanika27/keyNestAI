@@ -145,9 +145,25 @@ Not covered by any executed test: offline client create, update, and delete; exp
 
 The contract must be implemented and tested before this milestone is promoted from design to synchronization implementation. See `docs/offline-sync-design.md §§6-17` for pagination analysis, reconciliation selection, API contracts, migration requirements, and unresolved decisions.
 
-## Phase 6 — Sync implementation (planned)
-Interrupted upload resumption; idempotent retry; concurrent-edit conflict detection (no silent last-write-wins); deletion tombstone propagation to an offline-then-reconnected device; immutable change-sequence reconciliation.
+## Phase 6 — Cross-device sync (Milestones 6.5–6.7 complete)
 
+Milestone 6.5 reviewed source-specific push and pull conflict eligibility, source/version validation, transactional stale-conflict checks, dependent-outbox safeguards, all three resolution strategies, fresh record ID and nonce for keep-both, and the existing publication epoch protections. Regression tests and two-device live race cases passed. The native-family pull-conflict limitation remains deliberately constrained: while a related operation is pending, the conflict stays visible without resolution actions; the user must resolve the source-validated push conflict or retry the pending operation first. Eligibility was not broadened without remote-source evidence.
+
+Milestone 6.6 completes the end-user onboarding and recovery paths: explicit vault discovery and join, password validation, retryable unavailable-vault handling, confirmation before switching, preservation of prior IndexedDB records/tombstones/outbox, restartable initial sync, visible safe conflict handling, and device listing/revocation messaging. Joining does not create a vault automatically. Switching changes the active pointer only; it does not erase the previous local vault.
+
+Milestone 6.7 completed a full security review and cross-device lifecycle validation. The review found and resolved the conflict, stale remote, duplicate-ID/vault, orphaned-conflict, stale pull history, delete/delete retry-loop, device-scoped logout, vault-join key-material, metadata-validation, and duplicate-vault-create issues recorded in docs/security-review-phase-6.md. No critical data-loss, authorization, or conflict-resolution finding remains open.
+
+Executed validation:
+
+- Backend pytest: 123 passed against the dedicated Docker PostgreSQL database.
+- Shared sync tests: 7 files, 103 passed.
+- Web unit/integration suite, with its opt-in live E2E files excluded from this invocation: 35 files passed and 2 skipped; 353 tests passed and 30 skipped. The two E2E files were run separately against the live API.
+- Live API/Postgres E2E: 30 named cases passed across groups (10 cross-device lifecycle cases and 20 live API cases), including eight race cases each repeated three times (24 race iterations). These used real HTTP requests, the API process, and the dedicated Docker Postgres container. The server was restarted between rate-limited groups; the database was retained.
+- Focused 6.5 conflict regressions: 112 passed. Focused 6.6 web onboarding/auth/device workflows: 40 passed. Device API/Postgres integration: 20 passed, including access-token expiry and refresh rejection; these are API integration tests, not live HTTP E2E.
+- Web and shared TypeScript typechecks passed. The web production build passed. Lint exited successfully with 10 warnings and no errors. The production bundle emitted Vite's large-chunk warning.
+- No migration was added while completing 6.5–6.7. Existing migration head 0008_milestone_6_1 was present in the dedicated database; no new migration validation was required.
+
+Known limitations: a revoked device's already-issued stateless access token remains usable until expiry (at most 900 seconds); revocation blocks refresh and subsequent login but cannot erase local encrypted data. A client-chosen device ID is not a credential, so a person with the account password can enroll a new device. Device enrollment has no per-account cap, and concurrent first enrollment for the same ID can fail. A native-family pull conflict remains without direct resolution controls while its dependent operation is pending; all stored local data remains preserved. The in-memory rate limiter requires live race tests to run in groups with API restarts. Automated browser UI tests use jsdom; no manual browser accessibility audit was run.
 ## Phase 7 — Family sharing (planned)
 Unauthorized access by non-members; post-revocation access denial; concurrent membership-change conflict handling; correct re-encryption after key rotation.
 

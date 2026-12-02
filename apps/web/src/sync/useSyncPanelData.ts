@@ -28,6 +28,8 @@ export interface DisplayConflict extends DisplayRecord {
   /** Whether the local side is a live record (true) or only a tombstone (false) — keep-both
    * has nothing to duplicate in the tombstone case. */
   hasLocalRecord: boolean
+  resolvable: boolean
+  resolutionMessage: string | null
 }
 
 export interface SyncPanelData {
@@ -75,13 +77,14 @@ export function useSyncPanelData(vaultId: string, session: VaultSession) {
 
   const refresh = useCallback(async () => {
     try {
-      const [checkpoint, candidateRows, publishingRows, allConflicts, outboxRows, problems] = await Promise.all([
+      const [checkpoint, candidateRows, publishingRows, allConflicts, outboxRows, problems, tombstones] = await Promise.all([
         repository.getSyncCheckpoint(vaultId),
         repository.listLineageByState(vaultId, 'candidate'),
         repository.listLineageByState(vaultId, 'publishing'),
         repository.getConflictRecords(),
         repository.listOutboxEntries(vaultId),
         repository.checkLineageConsistency(vaultId),
+        repository.getTombstones(vaultId),
       ])
       const conflictsForVault = allConflicts.filter((conflict) => conflict.vaultId === vaultId)
 
@@ -99,9 +102,47 @@ export function useSyncPanelData(vaultId: string, session: VaultSession) {
           }
         }),
       )
+      const tombstonesByRecord = new Map(tombstones.map((row) => [row.recordId, row]))
       const conflicts: DisplayConflict[] = await Promise.all(
         conflictsForVault.map(async (conflict) => {
-          const record = await repository.getRecord(vaultId, conflict.recordId)
+          const [record, lineage] = await Promise.all([
+            repository.getRecord(vaultId, conflict.recordId),
+            repository.getLineage(vaultId, conflict.recordId),
+          ])
+          const localVersion = record?.version ?? tombstonesByRecord.get(conflict.recordId)?.recordVersion ?? null
+          const localMatches = localVersion === conflict.localVersion
+          const recordOutbox = outboxRows.filter((row) => row.recordId === conflict.recordId)
+          const baselineOperationId = conflict.conflictId.startsWith('push:') ? conflict.conflictId.slice(5) : null
+          const hasOtherOutboxRows = conflict.source === 'push'
+            ? recordOutbox.some((row) => row.operationId !== baselineOperationId)
+            : recordOutbox.length > 0
+          const hasNewerConflict = conflictsForVault.some((other) =>
+            other.recordId === conflict.recordId
+            && other.conflictId !== conflict.conflictId
+            && other.remoteVersion !== null
+            && conflict.remoteVersion !== null
+            && other.remoteVersion > conflict.remoteVersion,
+          )
+          const expectedLineage = conflict.source === 'pull'
+            ? lineage?.state === 'remoteKnownDiverged'
+            : lineage?.state === 'native' || lineage?.state === 'publishBlocked'
+          const relatedPush = conflict.source === 'pull' && conflictsForVault.some((other) =>
+            other.recordId === conflict.recordId && other.source === 'push',
+          )
+          let resolutionMessage: string | null = null
+          if (conflict.remoteVersion === null) {
+            resolutionMessage = 'The server version needed for a safe resolution is unavailable.'
+          } else if (!localMatches) {
+            resolutionMessage = 'This item changed after the conflict was recorded. Sync again to refresh its conflict state.'
+          } else if (hasNewerConflict) {
+            resolutionMessage = 'A newer server change exists for this item. Sync again to refresh the conflict state.'
+          } else if (!expectedLineage && relatedPush) {
+            resolutionMessage = 'Resolve the related local sync conflict first. This server change will then be refreshed from the resulting server state.'
+          } else if (hasOtherOutboxRows) {
+            resolutionMessage = 'This item has another local change waiting to sync. Sync that change first so it is not discarded.'
+          } else if (!expectedLineage) {
+            resolutionMessage = 'This item’s sync history no longer matches this conflict, so its resolution actions are unavailable.'
+          }
           return {
             recordId: conflict.recordId,
             conflictId: conflict.conflictId,
@@ -110,6 +151,8 @@ export function useSyncPanelData(vaultId: string, session: VaultSession) {
             localVersion: conflict.localVersion,
             remoteVersion: conflict.remoteVersion,
             hasLocalRecord: record !== null,
+            resolvable: resolutionMessage === null,
+            resolutionMessage,
             title: record !== null ? await titleFor(session, conflict.recordId) : null,
           }
         }),
